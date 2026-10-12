@@ -328,7 +328,7 @@ struct RemoteButtonsTests {
         #expect(Set(ButtonAction.allCases.map(\.category)) == Set(ButtonActionCategory.allCases))
     }
 
-    @Test func customShortcutsNeverRepeatWhileNavigationActionsStillCan() {
+    @Test func customShortcutsRepeatOnlyForUnmodifiedNavigationKeys() {
         #expect(!ButtonAction.customShortcut.allowsRepeat)
         #expect(!ButtonAction.focusInput.allowsRepeat)
         #expect(!ButtonAction.commandReturn.allowsRepeat)
@@ -351,6 +351,15 @@ struct RemoteButtonsTests {
         #expect(ButtonAction.scrollDown.allowsRepeat)
         #expect(ButtonAction.volumeDown.allowsRepeat)
         #expect(ButtonAction.deleteBackward.allowsRepeat)
+        let left = CustomKeyboardShortcut(keyCode: 123, modifierFlags: [], keyLabel: "←")
+        let backspace = CustomKeyboardShortcut(keyCode: 51, modifierFlags: [], keyLabel: "⌫")
+        let commandLeft = CustomKeyboardShortcut(keyCode: 123, modifierFlags: [.command], keyLabel: "←")
+        #expect(left.isRepeatableNavigationKey)
+        #expect(backspace.isRepeatableNavigationKey)
+        #expect(!commandLeft.isRepeatableNavigationKey)
+        #expect(ConfiguredButtonAction(action: .customShortcut, shortcut: left).allowsSingleClickRepeat)
+        #expect(ConfiguredButtonAction(action: .customShortcut, shortcut: backspace).allowsSingleClickRepeat)
+        #expect(!ConfiguredButtonAction(action: .customShortcut, shortcut: commandLeft).allowsSingleClickRepeat)
     }
 
     @Test func focusInputActionUsesInjectedComposerFocuser() {

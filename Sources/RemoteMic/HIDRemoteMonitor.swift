@@ -812,9 +812,12 @@ final class HIDRemoteMonitor {
                 )
                 guard processGestureCommands(commands) else { return }
             } else {
+                let configuredAction = settings.configuredAction(
+                    for: button, trigger: .singleClick, profileID: profileID
+                )
                 guard shouldAcceptRawPress(
                     button: button,
-                    action: action,
+                    configured: configuredAction,
                     allowsRapidPress: settings.allowsRapidPress(for: button, profileID: profileID),
                     frontmostBundleIdentifier: frontmostBundleIdentifier()
                 ) else {
@@ -830,7 +833,7 @@ final class HIDRemoteMonitor {
                 startRepeatIfNeeded(
                     usage: usage,
                     button: button,
-                    action: action
+                    configured: configuredAction
                 )
             }
         }
@@ -977,8 +980,22 @@ final class HIDRemoteMonitor {
         allowsRapidPress: Bool = false,
         frontmostBundleIdentifier: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
     ) -> Bool {
+        shouldAcceptRawPress(
+            button: button,
+            configured: ConfiguredButtonAction(action: action, shortcut: nil),
+            allowsRapidPress: allowsRapidPress,
+            frontmostBundleIdentifier: frontmostBundleIdentifier
+        )
+    }
+
+    func shouldAcceptRawPress(
+        button: RemoteButton,
+        configured: ConfiguredButtonAction,
+        allowsRapidPress: Bool = false,
+        frontmostBundleIdentifier: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    ) -> Bool {
         guard !Self.shouldRepeat(
-            action: action,
+            configured: configured,
             frontmostBundleIdentifier: frontmostBundleIdentifier
         ) else { return true }
         if allowsRapidPress {
@@ -993,13 +1010,21 @@ final class HIDRemoteMonitor {
         action: ButtonAction,
         frontmostBundleIdentifier: String?
     ) -> Bool {
-        guard action.allowsRepeat else { return false }
+        shouldRepeat(
+            configured: ConfiguredButtonAction(action: action, shortcut: nil),
+            frontmostBundleIdentifier: frontmostBundleIdentifier
+        )
+    }
+
+    static func shouldRepeat(
+        configured: ConfiguredButtonAction,
+        frontmostBundleIdentifier: String?
+    ) -> Bool {
+        guard configured.allowsSingleClickRepeat else { return false }
         guard frontmostBundleIdentifier == PresetApplication.remoteMic.bundleIdentifier else {
             return true
         }
-        return ![
-            .arrowUp, .arrowDown, .arrowLeft, .arrowRight, .scrollUp, .scrollDown, .deleteBackward,
-        ].contains(action)
+        return !configured.isDirectionalOrDeleteBackward
     }
 
     private func shouldUseNativePassthrough(
@@ -1037,15 +1062,15 @@ final class HIDRemoteMonitor {
     private func startRepeatIfNeeded(
         usage: UInt16,
         button: RemoteButton,
-        action: ButtonAction
+        configured: ConfiguredButtonAction
     ) {
         guard let interval = HIDRemoteTiming.repeatIntervalMilliseconds(for: button) else { return }
         guard
             !settings.hasSecondaryAction(for: button, profileID: profileID),
-            action != .disabled,
-            action != .appSwitcher,
+            configured.action != .disabled,
+            configured.action != .appSwitcher,
             Self.shouldRepeat(
-                action: action,
+                configured: configured,
                 frontmostBundleIdentifier: frontmostBundleIdentifier()
             )
         else { return }
@@ -1057,7 +1082,7 @@ final class HIDRemoteMonitor {
             guard let self, self.activeUsages.contains(usage) else { return }
             if self.settings.hasSecondaryAction(for: button, profileID: self.profileID) ||
                 !Self.shouldRepeat(
-                    action: action,
+                    configured: configured,
                     frontmostBundleIdentifier: self.frontmostBundleIdentifier()
                 ) {
                 self.repeatTimers.removeValue(forKey: usage)?.cancel()
@@ -1067,11 +1092,14 @@ final class HIDRemoteMonitor {
                 self.releaseForRevokedPermissions()
                 return
             }
-            let configured = ConfiguredButtonAction(
-                action: action,
-                shortcut: self.settings.shortcut(for: button, profileID: self.profileID)
+            let current = self.settings.configuredAction(
+                for: button, trigger: .singleClick, profileID: self.profileID
             )
-            if !self.actionPerformer(button, .singleClick, configured) {
+            guard current == configured else {
+                self.repeatTimers.removeValue(forKey: usage)?.cancel()
+                return
+            }
+            if !self.actionPerformer(button, .singleClick, current) {
                 self.releaseForRevokedPermissions()
             }
         }
