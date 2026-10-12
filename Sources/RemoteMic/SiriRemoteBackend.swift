@@ -179,28 +179,38 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
             onVoiceStreamEnded?()
             return
         }
-        // 0xAF input-enable 已在接口打开时写入；首次使用时初始化解码器
+        // 0xAF input-enable 已在接口打开时写入。上游 HCI helper 使用自己的
+        // libopus 解码器，因此本地 AVAudioConverter 仅作为 Direct HID 降级，
+        // 不能在上游路径启动前把语音会话拦截掉。
         if opusDecoder == nil {
             opusDecoder = try? OpusDecoder()
         }
+        if upstreamAudioClient.beginCapture() {
+            voiceActive = true
+            nativeAudioFrameSeen = false
+            sharedMicRing.setRemoteActive(true)
+            upstreamAudioCaptureActive = true
+            AppLogger.shared.write("SIRI REMOTE voice_capture route=upstream_packet_helper")
+            return
+        }
+
         guard opusDecoder != nil else {
             voiceActive = false
             sharedMicRing.setRemoteActive(false)
-            AppLogger.shared.write("SIRI REMOTE voice unavailable reason=opus_decoder_init_failed")
+            upstreamAudioCaptureActive = false
+            AppLogger.shared.write(
+                "SIRI REMOTE voice unavailable reason=upstream_unavailable_and_direct_decoder_missing"
+            )
             onVoiceStreamEnded?()
             return
         }
+
         voiceActive = true
         nativeAudioFrameSeen = false
         sharedMicRing.setRemoteActive(true)
-        if upstreamAudioClient.beginCapture() {
-            upstreamAudioCaptureActive = true
-            AppLogger.shared.write("SIRI REMOTE voice_capture route=upstream_packet_helper")
-        } else {
-            upstreamAudioCaptureActive = false
-            nativeMicCapture.startVoice()
-            AppLogger.shared.write("SIRI REMOTE voice_capture route=legacy_fallback")
-        }
+        upstreamAudioCaptureActive = false
+        nativeMicCapture.startVoice()
+        AppLogger.shared.write("SIRI REMOTE voice_capture route=legacy_fallback")
     }
 
     func stopMicrophone() {
