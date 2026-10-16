@@ -2429,7 +2429,7 @@ struct SettingsView: View {
                                         Text("about.version.current")
                                             .font(.subheadline)
                                             .foregroundStyle(.secondary)
-                                        Text(currentVersion)
+                                        Text(currentVersionWithBuild)
                                             .font(.system(size: 28, weight: .semibold))
                                             .monospacedDigit()
                                             .contentShape(Rectangle())
@@ -2782,6 +2782,18 @@ struct SettingsView: View {
         Bundle.main.object(
             forInfoDictionaryKey: "CFBundleShortVersionString"
         ) as? String ?? localization.text("common.value.unknown")
+    }
+
+    private var currentVersionWithBuild: String {
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else {
+            return currentVersion
+        }
+        return String(
+            format: localization.text("about.version.current_with_build"),
+            locale: localization.locale,
+            arguments: [currentVersion, build]
+        )
     }
 
     private func languageTitle(_ language: AppLanguage) -> String {
