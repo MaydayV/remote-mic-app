@@ -117,8 +117,20 @@ notarize() {
 
 staple_and_validate() {
   local artifact="$1"
-  xcrun stapler staple "$artifact"
-  xcrun stapler validate "$artifact"
+  local attempt=1
+  local max_attempts=4
+  while (( attempt <= max_attempts )); do
+    print "Stapling and validating $artifact (attempt $attempt/$max_attempts)"
+    if xcrun stapler staple "$artifact" && xcrun stapler validate "$artifact"; then
+      return 0
+    fi
+    if (( attempt == max_attempts )); then
+      print -u2 "staple/validate failed after $max_attempts attempts: $artifact"
+      return 1
+    fi
+    sleep $((attempt * 15))
+    ((attempt++))
+  done
 }
 
 extract_release_notes() {
