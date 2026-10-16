@@ -4,6 +4,22 @@ import Testing
 
 @Suite("Bluetooth lifecycle")
 struct BluetoothLifecycleTests {
+    @Test func batteryPollingOnlyRunsWithoutAnActiveNotificationSubscription() {
+        #expect(BluetoothBatteryPollingPolicy.interval == 300)
+        #expect(BluetoothBatteryPollingPolicy.shouldPoll(
+            supportsNotifications: false,
+            isNotifying: false
+        ))
+        #expect(BluetoothBatteryPollingPolicy.shouldPoll(
+            supportsNotifications: true,
+            isNotifying: false
+        ))
+        #expect(!BluetoothBatteryPollingPolicy.shouldPoll(
+            supportsNotifications: true,
+            isNotifying: true
+        ))
+    }
+
     @Test func generationAndPhaseRejectStaleCallbacks() {
         let phase = BluetoothLifecyclePhase.connecting(1)
         #expect(phase.acceptsDidConnect(generation: 1))
