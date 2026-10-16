@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="${0:A:h:h}"
 source "$ROOT/scripts/release-variant.sh"
+source "$ROOT/scripts/stapler-validate.sh"
 OUTPUT_DIR="$RELEASE_OUTPUT_DIR"
 DISPLAY_NAME="Remote Mic"
 VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$ROOT/Resources/Info.plist")"
@@ -56,7 +57,7 @@ if [[ "$REQUIRE_DEVELOPER_ID_SIGNING" == "1" ]]; then
   print -r -- "$DMG_SIGNATURE_DETAILS" | rg -q "^TeamIdentifier=$EXPECTED_DEVELOPER_TEAM_ID$"
 fi
 if [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
-  xcrun stapler validate "$DMG"
+  stapler_validate_with_retry "$DMG"
   /usr/sbin/spctl -a -vv -t open --context context:primary-signature "$DMG"
 fi
 (

@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="${0:A:h:h}"
 source "$ROOT/scripts/release-variant.sh"
+source "$ROOT/scripts/stapler-validate.sh"
 PACKAGE="${1:?usage: verify-doubao-driver-pkg.sh PACKAGE install|uninstall}"
 MODE="${2:?usage: verify-doubao-driver-pkg.sh PACKAGE install|uninstall}"
 VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$ROOT/Resources/Info.plist")"
@@ -142,7 +143,7 @@ if [[ "$REQUIRE_DEVELOPER_ID_SIGNING" == "1" ]]; then
   print -r -- "$SIGNATURE_DETAILS" | rg -q "Developer ID Installer: .*\\($EXPECTED_DEVELOPER_TEAM_ID\\)"
 fi
 if [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
-  xcrun stapler validate "$PACKAGE"
+  stapler_validate_with_retry "$PACKAGE"
   /usr/sbin/spctl -a -vv -t install "$PACKAGE"
 fi
 print "DOUBAO DRIVER PACKAGE VERIFY PASS: $PACKAGE ($MODE)"

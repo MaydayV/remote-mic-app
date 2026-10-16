@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="${0:A:h:h}"
 source "$ROOT/scripts/release-variant.sh"
+source "$ROOT/scripts/stapler-validate.sh"
 if [[ "$#" -gt 1 ]]; then
   print -u2 "usage: $0 [APP]"
   exit 1
@@ -202,7 +203,7 @@ if rg -a -q '/Users/[^/[:space:]]+|/tmp/remote-bridge|AA:BB:CC:DD:EE:FF' "$APP/C
 fi
 
 if [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
-  xcrun stapler validate "$APP"
+  stapler_validate_with_retry "$APP"
   /usr/sbin/spctl -a -vv -t open --context context:primary-signature "$APP"
 fi
 
