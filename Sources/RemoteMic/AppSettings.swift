@@ -10,6 +10,7 @@ private struct PersonalizedConfiguration: Codable {
     let formatVersion: Int
     let gainDB: Double
     let selectedAudioDeviceUID: String
+    let karaokeOutputDeviceUID: String?
     let customMappingEnabled: Bool
     let buttonBindings: [String: ButtonAction]
     let buttonShortcuts: [String: CustomKeyboardShortcut]
@@ -21,6 +22,8 @@ private struct PersonalizedConfiguration: Codable {
     let openMainWindowAtLaunch: Bool?
     let experimentalContinuousRecordingEnabled: Bool?
     let voiceFnTapModeEnabled: Bool?
+    let voiceKeyMode: VoiceKeyMode?
+    let buttonRapidPressEnabled: [String: Bool]?
     let continuousRecordingPowerBindingBackup: ConfiguredButtonAction?
 }
 
@@ -91,6 +94,31 @@ struct VoiceSessionUsageRecord: Codable, Equatable, Identifiable {
     let endedAt: Date
     let duration: TimeInterval
     let source: UsageEventSource?
+    let applicationName: String?
+
+    init(id: UUID, startedAt: Date?, endedAt: Date, duration: TimeInterval,
+         source: UsageEventSource?, applicationName: String? = nil) {
+        self.id = id
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.duration = duration
+        self.source = source
+        self.applicationName = applicationName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, startedAt, endedAt, duration, source, applicationName
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
+        endedAt = try container.decode(Date.self, forKey: .endedAt)
+        duration = try container.decode(TimeInterval.self, forKey: .duration)
+        source = try container.decodeIfPresent(UsageEventSource.self, forKey: .source)
+        applicationName = try container.decodeIfPresent(String.self, forKey: .applicationName)
+    }
 }
 
 private struct DailyUsageMetadata: Codable {
@@ -224,12 +252,15 @@ final class AppSettings: ObservableObject {
         static let gainDB = "gainDB"
         static let activeBackendKind = "activeBackendKind"
         static let selectedAudioDeviceUID = "selectedAudioDeviceUID"
+        static let karaokeOutputDeviceUID = "karaokeOutputDeviceUID"
+        static let lastUserSelectedInputDeviceUID = "lastUserSelectedInputDeviceUID"
         static let customMappingEnabled = "customMappingEnabled"
         static let legacyExclusiveHID = "exclusiveHID"
         static let buttonBindings = "buttonBindings"
         static let buttonShortcuts = "buttonShortcuts"
         static let buttonApplicationProfileIDs = "buttonApplicationProfileIDs"
         static let secondaryButtonBindings = "secondaryButtonBindings"
+        static let buttonRapidPressEnabled = "buttonRapidPressEnabled"
         static let customApplicationProfiles = "customApplicationProfiles"
         static let peripheralIdentifier = "peripheralIdentifier"
         static let remoteDeviceProfiles = "remoteDeviceProfiles"
@@ -239,6 +270,7 @@ final class AppSettings: ObservableObject {
         static let openMainWindowAtLaunch = "openMainWindowAtLaunch"
         static let experimentalContinuousRecordingEnabled = "experimentalContinuousRecordingEnabled"
         static let voiceFnTapModeEnabled = "voiceFnTapModeEnabled"
+        static let voiceKeyMode = "voiceKeyMode"
         static let continuousRecordingPowerBindingBackup = "continuousRecordingPowerBindingBackup"
         static let lastLaunchedBuild = "launch.lastLaunchedBuild"
         static let totalButtonPressCount = "usage.totalButtonPressCount"
@@ -262,6 +294,17 @@ final class AppSettings: ObservableObject {
 
     @Published var selectedAudioDeviceUID: String {
         didSet { defaults.set(selectedAudioDeviceUID, forKey: Keys.selectedAudioDeviceUID) }
+    }
+
+    @Published var karaokeOutputDeviceUID: String {
+        didSet { defaults.set(karaokeOutputDeviceUID, forKey: Keys.karaokeOutputDeviceUID) }
+    }
+
+    /// The last physical input chosen by the user, used when the virtual input
+    /// is temporarily unavailable and the app needs a safe fallback.
+    var lastUserSelectedInputDeviceUID: String? {
+        get { defaults.string(forKey: Keys.lastUserSelectedInputDeviceUID) }
+        set { defaults.set(newValue, forKey: Keys.lastUserSelectedInputDeviceUID) }
     }
 
     @Published var customMappingEnabled: Bool {
@@ -292,6 +335,13 @@ final class AppSettings: ObservableObject {
     @Published var secondaryButtonBindings: [RemoteButton: [ButtonTrigger: ConfiguredButtonAction]] {
         didSet {
             saveSecondaryBindings()
+            saveSelectedRemoteProfileMappings()
+        }
+    }
+
+    @Published var buttonRapidPressEnabled: [RemoteButton: Bool] {
+        didSet {
+            saveButtonRapidPressEnabled()
             saveSelectedRemoteProfileMappings()
         }
     }
@@ -336,6 +386,10 @@ final class AppSettings: ObservableObject {
                 forKey: Keys.voiceFnTapModeEnabled
             )
         }
+    }
+
+    @Published var voiceKeyMode: VoiceKeyMode {
+        didSet { defaults.set(voiceKeyMode.rawValue, forKey: Keys.voiceKeyMode) }
     }
 
     private var continuousRecordingPowerBindingBackup: ConfiguredButtonAction? {
@@ -413,6 +467,7 @@ final class AppSettings: ObservableObject {
             ? 10.0
             : defaults.double(forKey: Keys.gainDB)
         selectedAudioDeviceUID = defaults.string(forKey: Keys.selectedAudioDeviceUID) ?? ""
+        karaokeOutputDeviceUID = defaults.string(forKey: Keys.karaokeOutputDeviceUID) ?? ""
         if defaults.object(forKey: Keys.customMappingEnabled) != nil {
             customMappingEnabled = defaults.bool(forKey: Keys.customMappingEnabled)
         } else {
@@ -474,6 +529,15 @@ final class AppSettings: ObservableObject {
             secondaryButtonBindings = [:]
         }
 
+        if let data = defaults.data(forKey: Keys.buttonRapidPressEnabled),
+           let decoded = try? JSONDecoder().decode([String: Bool].self, from: data) {
+            buttonRapidPressEnabled = Dictionary(uniqueKeysWithValues: decoded.compactMap { key, value in
+                RemoteButton(rawValue: key).map { ($0, value) }
+            })
+        } else {
+            buttonRapidPressEnabled = [:]
+        }
+
         customApplicationProfiles = defaults
             .data(forKey: Keys.customApplicationProfiles)
             .flatMap { try? JSONDecoder().decode([CustomApplicationProfile].self, from: $0) }
@@ -494,6 +558,9 @@ final class AppSettings: ObservableObject {
         voiceFnTapModeEnabled = defaults.bool(
             forKey: Keys.voiceFnTapModeEnabled
         )
+        voiceKeyMode = VoiceKeyMode(
+            rawValue: defaults.string(forKey: Keys.voiceKeyMode) ?? ""
+        ) ?? .function
         continuousRecordingPowerBindingBackup = defaults
             .data(forKey: Keys.continuousRecordingPowerBindingBackup)
             .flatMap { try? JSONDecoder().decode(ConfiguredButtonAction.self, from: $0) }
@@ -603,7 +670,10 @@ final class AppSettings: ObservableObject {
     }
 
     func setOnboardingVoiceTool(_ voiceTool: OnboardingVoiceTool) {
-        let shouldEnableFnTap = voiceTool == .typeless
+        if voiceTool == .typeless, voiceKeyMode != .function {
+            voiceKeyMode = .function
+        }
+        let shouldEnableFnTap = voiceTool == .typeless && voiceKeyMode == .function
         if voiceFnTapModeEnabled != shouldEnableFnTap {
             voiceFnTapModeEnabled = shouldEnableFnTap
         }
@@ -664,6 +734,20 @@ final class AppSettings: ObservableObject {
               let profile = remoteDeviceProfiles.first(where: { $0.id == profileID })
         else { return applicationProfileID(for: button) }
         return profile.mappings.parsedButtonApplicationProfileIDs[button]
+    }
+
+    func allowsRapidPress(for button: RemoteButton) -> Bool { buttonRapidPressEnabled[button] ?? false }
+
+    func allowsRapidPress(for button: RemoteButton, profileID: UUID?) -> Bool {
+        guard let profileID, profileID != selectedRemoteProfileID,
+              let profile = remoteDeviceProfiles.first(where: { $0.id == profileID })
+        else { return allowsRapidPress(for: button) }
+        return profile.mappings.parsedButtonRapidPressEnabled[button] ?? false
+    }
+
+    func setAllowsRapidPress(_ enabled: Bool, for button: RemoteButton) {
+        if enabled { buttonRapidPressEnabled[button] = true }
+        else { buttonRapidPressEnabled.removeValue(forKey: button) }
     }
 
     func customApplicationProfile(id: UUID?) -> CustomApplicationProfile? {
@@ -735,6 +819,7 @@ final class AppSettings: ObservableObject {
         buttonShortcuts = profile.mappings.parsedButtonShortcuts
         buttonApplicationProfileIDs = profile.mappings.parsedButtonApplicationProfileIDs
         secondaryButtonBindings = profile.mappings.parsedSecondaryButtonBindings
+        buttonRapidPressEnabled = profile.mappings.parsedButtonRapidPressEnabled
         isLoadingRemoteProfile = false
     }
 
@@ -809,7 +894,8 @@ final class AppSettings: ObservableObject {
             buttonBindings: buttonBindings,
             buttonShortcuts: buttonShortcuts,
             buttonApplicationProfileIDs: buttonApplicationProfileIDs,
-            secondaryButtonBindings: secondaryButtonBindings
+            secondaryButtonBindings: secondaryButtonBindings,
+            buttonRapidPressEnabled: buttonRapidPressEnabled
         )
     }
 
@@ -906,6 +992,7 @@ final class AppSettings: ObservableObject {
         buttonShortcuts = [:]
         buttonApplicationProfileIDs = [:]
         secondaryButtonBindings = [:]
+        buttonRapidPressEnabled = [:]
         if experimentalContinuousRecordingEnabled {
             continuousRecordingPowerBindingBackup = ConfiguredButtonAction(
                 action: .escape,
@@ -956,6 +1043,7 @@ final class AppSettings: ObservableObject {
         _ duration: TimeInterval,
         startedAt: Date? = nil,
         source: UsageEventSource = .unknown,
+        applicationName: String? = nil,
         at date: Date = Date(),
         calendar: Calendar = .current
     ) {
@@ -1012,7 +1100,8 @@ final class AppSettings: ObservableObject {
                 startedAt: startedAt,
                 endedAt: date,
                 duration: duration,
-                source: source
+                source: source,
+                applicationName: applicationName
             )]
         )
     }
@@ -1171,6 +1260,7 @@ final class AppSettings: ObservableObject {
             formatVersion: 1,
             gainDB: gainDB,
             selectedAudioDeviceUID: selectedAudioDeviceUID,
+            karaokeOutputDeviceUID: karaokeOutputDeviceUID,
             customMappingEnabled: customMappingEnabled,
             buttonBindings: Dictionary(
                 uniqueKeysWithValues: buttonBindings.map { ($0.key.rawValue, $0.value) }
@@ -1195,6 +1285,10 @@ final class AppSettings: ObservableObject {
             openMainWindowAtLaunch: openMainWindowAtLaunch,
             experimentalContinuousRecordingEnabled: experimentalContinuousRecordingEnabled,
             voiceFnTapModeEnabled: voiceFnTapModeEnabled,
+            voiceKeyMode: voiceKeyMode,
+            buttonRapidPressEnabled: buttonRapidPressEnabled.isEmpty ? nil : Dictionary(
+                uniqueKeysWithValues: buttonRapidPressEnabled.map { ($0.key.rawValue, $0.value) }
+            ),
             continuousRecordingPowerBindingBackup: continuousRecordingPowerBindingBackup
         )
         let encoder = JSONEncoder()
@@ -1241,11 +1335,15 @@ final class AppSettings: ObservableObject {
 
         gainDB = configuration.gainDB
         selectedAudioDeviceUID = configuration.selectedAudioDeviceUID
+        karaokeOutputDeviceUID = configuration.karaokeOutputDeviceUID ?? ""
         customMappingEnabled = configuration.customMappingEnabled
         buttonBindings = Self.defaultBindings.merging(importedBindings) { _, imported in imported }
         buttonShortcuts = importedShortcuts
         buttonApplicationProfileIDs = importedApplicationProfileIDs
         secondaryButtonBindings = importedSecondaryBindings
+        buttonRapidPressEnabled = Dictionary(uniqueKeysWithValues: (configuration.buttonRapidPressEnabled ?? [:]).compactMap { key, value in
+            RemoteButton(rawValue: key).map { ($0, value) }
+        })
         customApplicationProfiles = configuration.customApplicationProfiles ?? []
         applicationLanguage = configuration.applicationLanguage
         showDockIcon = configuration.showDockIcon
@@ -1253,6 +1351,8 @@ final class AppSettings: ObservableObject {
             self.openMainWindowAtLaunch = openMainWindowAtLaunch
         }
         voiceFnTapModeEnabled = configuration.voiceFnTapModeEnabled ?? false
+        voiceKeyMode = configuration.voiceKeyMode ?? .function
+        if voiceKeyMode != .function { voiceFnTapModeEnabled = false }
         applyContinuousRecordingExperimentState(
             enabled: configuration.experimentalContinuousRecordingEnabled ?? false,
             backup: configuration.continuousRecordingPowerBindingBackup
@@ -1282,6 +1382,11 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    private func saveButtonRapidPressEnabled() {
+        let raw = Dictionary(uniqueKeysWithValues: buttonRapidPressEnabled.map { ($0.key.rawValue, $0.value) })
+        if let data = try? JSONEncoder().encode(raw) { defaults.set(data, forKey: Keys.buttonRapidPressEnabled) }
+    }
+
     private func saveSecondaryBindings() {
         let raw = Dictionary(uniqueKeysWithValues: secondaryButtonBindings.map { button, bindings in
             (
@@ -1303,7 +1408,8 @@ final class AppSettings: ObservableObject {
             buttonBindings: buttonBindings,
             buttonShortcuts: buttonShortcuts,
             buttonApplicationProfileIDs: buttonApplicationProfileIDs,
-            secondaryButtonBindings: secondaryButtonBindings
+            secondaryButtonBindings: secondaryButtonBindings,
+            buttonRapidPressEnabled: buttonRapidPressEnabled
         )
     }
 

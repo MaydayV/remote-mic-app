@@ -44,6 +44,39 @@ struct VirtualAudioConnectionLifecycleTests {
         ))
     }
 
+    @Test func onDemandModeReleasesIdleConnectedAudioButKeepsActiveVoiceReady() {
+        #expect(!VirtualAudioConnectionLifecyclePolicy.shouldBeActive(
+            readyBluetoothBridgeCount: 1,
+            testToneActive: false,
+            keepAliveWhileConnected: false
+        ))
+        #expect(!VirtualAudioConnectionLifecyclePolicy.shouldBeActive(
+            readyBluetoothBridgeCount: 0,
+            siriRemoteReady: true,
+            testToneActive: false,
+            keepAliveWhileConnected: false
+        ))
+        #expect(VirtualAudioConnectionLifecyclePolicy.shouldBeActive(
+            readyBluetoothBridgeCount: 1,
+            bluetoothVoiceActive: true,
+            testToneActive: false,
+            keepAliveWhileConnected: false
+        ))
+        #expect(VirtualAudioConnectionLifecyclePolicy.shouldBeActive(
+            readyBluetoothBridgeCount: 0,
+            siriRemoteVoiceActive: true,
+            testToneActive: false,
+            keepAliveWhileConnected: false
+        ))
+    }
+
+    @Test func bridgeDefaultsToOnDemandVirtualAudioAndAllowsExplicitKeepAlive() {
+        #expect(!BridgeAppModel(virtualAudioKeepAliveEnabled: false).isVirtualAudioKeepAliveEnabled)
+        #expect(BridgeAppModel(virtualAudioKeepAliveEnabled: true).isVirtualAudioKeepAliveEnabled)
+        #expect(BridgeAppModel.onDemandVirtualAudioReleaseDelay >= 1)
+        #expect(BridgeAppModel.onDemandVirtualAudioReleaseDelay <= 5)
+    }
+
     @Test func remoteAudioSampleRatePolicySwitchesInBothDirections() {
         #expect(RemoteAudioFormat.needsReconfiguration(
             current: RemoteAudioFormat.xiaomiSampleRate,
@@ -56,6 +89,21 @@ struct VirtualAudioConnectionLifecycleTests {
         #expect(!RemoteAudioFormat.needsReconfiguration(
             current: RemoteAudioFormat.xiaomiSampleRate,
             incoming: RemoteAudioFormat.xiaomiSampleRate
+        ))
+    }
+
+    @Test func healthyExplicitOutputIgnoresDefaultSystemOutputNotifications() {
+        #expect(VirtualAudioRecoveryPolicy.shouldIgnoreDefaultSystemOutputChange(
+            details: "properties=default_system_output",
+            configurationHealthy: true
+        ))
+        #expect(!VirtualAudioRecoveryPolicy.shouldIgnoreDefaultSystemOutputChange(
+            details: "properties=default_system_output",
+            configurationHealthy: false
+        ))
+        #expect(!VirtualAudioRecoveryPolicy.shouldIgnoreDefaultSystemOutputChange(
+            details: "properties=devices",
+            configurationHealthy: true
         ))
     }
 
@@ -81,6 +129,21 @@ struct VirtualAudioConnectionLifecycleTests {
             in: [virtual, usb],
             excludingUID: virtual.uid,
             builtInDeviceIDs: []
+        )
+
+        #expect(fallback == usb)
+    }
+
+    @Test func fallbackPrefersTheUsersRememberedPhysicalInput() {
+        let virtual = AudioDeviceInfo(id: 1, uid: "virtual", name: "MiRemoteV 2ch")
+        let builtIn = AudioDeviceInfo(id: 2, uid: "built-in", name: "MacBook Microphone")
+        let usb = AudioDeviceInfo(id: 3, uid: "usb", name: "USB Microphone")
+
+        let fallback = DefaultInputFallbackPolicy.preferredFallback(
+            in: [virtual, builtIn, usb],
+            excludingUID: virtual.uid,
+            builtInDeviceIDs: [builtIn.id],
+            preferredUID: usb.uid
         )
 
         #expect(fallback == usb)

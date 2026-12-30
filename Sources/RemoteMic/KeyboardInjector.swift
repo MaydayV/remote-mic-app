@@ -5,6 +5,11 @@ import Darwin
 import Foundation
 
 enum KeyboardInjector {
+    enum MouseClickButton: String, Equatable {
+        case left
+        case right
+        case middle
+    }
     typealias ApplicationOpener = (
         URL,
         PresetApplication,
@@ -20,8 +25,10 @@ enum KeyboardInjector {
     typealias CmuxCommandRunner = (URL, [String], TimeInterval) -> CmuxCommandResult
     typealias KeyPoster = (CGKeyCode, CGEventFlags) -> Void
     typealias KeyStatePoster = (CGKeyCode, Bool, CGEventFlags) -> Bool
+    typealias ScrollPoster = (Int32) -> Void
 
     static let leftCommandKeyCode: CGKeyCode = 55
+    static let rightCommandKeyCode: CGKeyCode = 54
 
     final class AppSwitcherSession {
         private let keyStatePoster: KeyStatePoster
@@ -126,6 +133,8 @@ enum KeyboardInjector {
     static let syntheticEventMarker: Int64 = 0x5849_414F
     static let contextualMenuKeyCode: CGKeyCode = 110
     static let functionKeyCode: CGKeyCode = 63
+    /// Number of conversation lines moved by one scroll action.
+    static let scrollLineCount: Int32 = 3
     private static let focusRequests = ApplicationFocusRequestGate()
     private static let focusQueue = DispatchQueue(
         label: "RemoteMic.application-focus",
@@ -166,6 +175,26 @@ enum KeyboardInjector {
     }
 
     @discardableResult
+    static func setVoiceKeyPressed(
+        mode: VoiceKeyMode,
+        isPressed: Bool,
+        accessibilityTrusted: () -> Bool = { isAccessibilityTrusted },
+        keyStatePoster: KeyStatePoster = postKeyState
+    ) -> Bool {
+        guard accessibilityTrusted() else { return false }
+        let flags: CGEventFlags
+        switch mode {
+        case .function:
+            flags = isPressed ? .maskSecondaryFn : []
+        case .leftCommand, .rightCommand:
+            flags = isPressed ? .maskCommand : []
+        case .leftOption, .rightOption:
+            flags = isPressed ? .maskAlternate : []
+        }
+        return keyStatePoster(CGKeyCode(mode.keyCode), isPressed, flags)
+    }
+
+    @discardableResult
     static func send(
         _ action: ButtonAction,
         shortcut: CustomKeyboardShortcut? = nil,
@@ -181,8 +210,21 @@ enum KeyboardInjector {
         customApplicationURL: (CustomApplicationProfile) -> URL? = resolveCustomApplicationURL,
         customApplicationOpener: CustomApplicationOpener = openCustomApplication,
         customApplicationFocuser: @escaping CustomApplicationFocuser = focusCustomApplication,
+        frontmostComposerFocuser: (@escaping (Bool) -> Void) -> Bool = { completion in
+            guard let processIdentifier = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+                completion(false)
+                return false
+            }
+            let focused = focusComposer(processIdentifier: processIdentifier)
+            completion(focused)
+            return focused
+        },
         accessibilityTrusted: () -> Bool = { isAccessibilityTrusted },
-        keyPoster: KeyPoster = { postKey(code: $0, flags: $1) }
+        keyPoster: KeyPoster = { postKey(code: $0, flags: $1) },
+        keyStatePoster: KeyStatePoster = postKeyState,
+        scrollPoster: ScrollPoster = { postScrollWheel(lines: $0) },
+        shortcutEventPoster: (CGEvent) -> Bool = ShortcutEventSequence.post,
+        shortcutHardwareFlags: () -> CGEventFlags = { CGEventSource.flagsState(.hidSystemState) }
     ) -> Bool {
         guard action != .disabled else { return true }
         if action.isAppInternal {
@@ -218,6 +260,12 @@ enum KeyboardInjector {
         if action == .customShortcut, shortcut == nil {
             AppLogger.shared.write("SHORTCUT ACTION ignored reason=not_configured")
             return true
+        }
+        if action == .focusInput {
+            guard accessibilityTrusted() else { return false }
+            return frontmostComposerFocuser { focused in
+                AppLogger.shared.write("APP FOCUS action=focus_input focused=\(focused)")
+            }
         }
         guard accessibilityTrusted() else { return false }
 
@@ -262,6 +310,10 @@ enum KeyboardInjector {
             keyPoster(123, [])
         case .arrowRight:
             keyPoster(124, [])
+        case .scrollUp:
+            scrollPoster(scrollLineCount)
+        case .scrollDown:
+            scrollPoster(-scrollLineCount)
         case .deleteBackward:
             keyPoster(51, [])
         case .showDesktop:
@@ -270,6 +322,8 @@ enum KeyboardInjector {
             keyPoster(contextualMenuKeyCode, [])
         case .appSwitcher:
             keyPoster(48, .maskCommand)
+        case .switchToPreviousApp:
+            return switchToPreviousApp(keyStatePoster: keyStatePoster)
         case .volumeUp:
             postSystemKey(type: 0)
         case .volumeDown:
@@ -278,23 +332,110 @@ enum KeyboardInjector {
             postSystemKey(type: 7)
         case .playPause:
             postSystemKey(type: 16)
+        case .mouseLeftClick:
+            postMouseClick(button: .left)
+        case .mouseRightClick:
+            postMouseClick(button: .right)
+        case .mouseMiddleClick:
+            postMouseClick(button: .middle)
         case .previousCommandLeft:
             keyPoster(123, .maskCommand)
         case .nextCommandRight:
             keyPoster(124, .maskCommand)
         case .customShortcut:
             if let shortcut {
-                keyPoster(CGKeyCode(shortcut.keyCode), shortcut.cgEventFlags)
+                let eventFlags = shortcut.cgEventFlags
+                if !eventFlags.isEmpty {
+                    return ShortcutEventSequence.send(
+                        keyCode: CGKeyCode(shortcut.keyCode),
+                        modifiers: eventFlags,
+                        hardwareFlags: shortcutHardwareFlags,
+                        eventPoster: shortcutEventPoster
+                    )
+                }
+                keyPoster(CGKeyCode(shortcut.keyCode), eventFlags)
+                AppLogger.shared.write(
+                    "SHORTCUT ACTION submitted key_code=\(shortcut.keyCode) " +
+                        "modifier_flags=\(eventFlags.rawValue) standalone=false"
+                )
             }
+        case .focusInput:
+            break
         case .openCustomApplication:
             break
-        case .toggleLongRecording:
+        case .toggleLongRecording, .toggleMouseMode:
             break
         case .openRemoteMic, .openCodex, .openClaude, .openCmux, .openWeChat, .openCursor, .openXcode,
              .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openSafari, .openZed:
             break
         }
         return true
+    }
+
+    /// Sends one complete Command-Tab transaction and immediately releases it.
+    /// This is intentionally separate from `AppSwitcherSession`, which keeps
+    /// Command held while the user navigates the switcher.
+    static func switchToPreviousApp(
+        keyStatePoster: KeyStatePoster,
+        diagnosticLogger: (String) -> Void = { AppLogger.shared.write($0) }
+    ) -> Bool {
+        let operationID = UUID().uuidString
+        let prefix = "KEYBOARD PREVIOUS_APP operation_id=\(operationID)"
+        diagnosticLogger("\(prefix) phase=requested")
+        let commandDown = keyStatePoster(leftCommandKeyCode, true, .maskCommand)
+        var tabDown = false
+        var tabUp = false
+        if commandDown {
+            tabDown = keyStatePoster(48, true, .maskCommand)
+            tabUp = keyStatePoster(48, false, .maskCommand)
+        }
+        // Always attempt the release, including when an earlier post failed.
+        let commandUp = keyStatePoster(leftCommandKeyCode, false, [])
+        let submitted = commandDown && tabDown && tabUp && commandUp
+        diagnosticLogger(
+            "\(prefix) phase=completed result=\(submitted ? "submitted" : "failed") " +
+                "command_down=\(commandDown) tab_down=\(tabDown) " +
+                "tab_up=\(tabUp) command_up=\(commandUp) user_visible_result=unknown"
+        )
+        return submitted
+    }
+
+    static func postMouseClick(button: MouseClickButton, at point: CGPoint? = nil) {
+        guard let location = point ?? CGEvent(source: nil)?.location,
+              let source = CGEventSource(stateID: .hidSystemState) else { return }
+        let downType: CGEventType
+        let upType: CGEventType
+        let mouseButton: CGMouseButton
+        switch button {
+        case .left:
+            downType = .leftMouseDown; upType = .leftMouseUp; mouseButton = .left
+        case .right:
+            downType = .rightMouseDown; upType = .rightMouseUp; mouseButton = .right
+        case .middle:
+            downType = .otherMouseDown; upType = .otherMouseUp; mouseButton = .center
+        }
+        guard let down = CGEvent(mouseEventSource: source, mouseType: downType,
+                                 mouseCursorPosition: location, mouseButton: mouseButton),
+              let up = CGEvent(mouseEventSource: source, mouseType: upType,
+                               mouseCursorPosition: location, mouseButton: mouseButton)
+        else { return }
+        if button == .middle {
+            down.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+            up.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        }
+        down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+        up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+
+    static func postMouseMoved(to point: CGPoint) {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let event = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                                  mouseCursorPosition: point, mouseButton: .left)
+        else { return }
+        event.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+        event.post(tap: .cghidEventTap)
     }
 
     private static func open(
@@ -376,6 +517,92 @@ enum KeyboardInjector {
         return NSWorkspace.shared.urlForApplication(
             withBundleIdentifier: application.bundleIdentifier
         )
+    }
+
+    /// Scroll events are routed to the window under the event location. Aim
+    /// them at the frontmost window instead of wherever the mouse is resting.
+    static func scrollTargetLocation(
+        windowFrame: CGRect?,
+        mouseLocation: CGPoint
+    ) -> CGPoint {
+        guard let windowFrame,
+              windowFrame.width > 0,
+              windowFrame.height > 0
+        else { return mouseLocation }
+        return CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+    }
+
+    /// Picks the largest ordinary window belonging to a process from a
+    /// CGWindowList snapshot. This is the fallback when AX focused-window
+    /// lookup is unavailable.
+    static func frontmostWindowFrame(
+        windowInfo: [[String: Any]],
+        processIdentifier: pid_t
+    ) -> CGRect? {
+        windowInfo
+            .filter { entry in
+                guard let owner = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                      owner.int32Value == processIdentifier,
+                      let layer = entry[kCGWindowLayer as String] as? NSNumber,
+                      layer.intValue == 0
+                else { return false }
+                return true
+            }
+            .compactMap { entry -> CGRect? in
+                guard let bounds = entry[kCGWindowBounds as String] as? NSDictionary else {
+                    return nil
+                }
+                return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+            }
+            .filter { $0.width > 0 && $0.height > 0 }
+            .max { $0.width * $0.height < $1.width * $1.height }
+    }
+
+    private static func frontmostWindowFrame() -> CGRect? {
+        guard let processIdentifier = NSWorkspace.shared
+            .frontmostApplication?
+            .processIdentifier
+        else { return nil }
+        let application = AXUIElementCreateApplication(processIdentifier)
+        if let window = axAttribute(application, attribute: kAXFocusedWindowAttribute),
+           CFGetTypeID(window) == AXUIElementGetTypeID(),
+           let frame = axFrame(window as! AXUIElement),
+           frame.width > 0,
+           frame.height > 0 {
+            return frame
+        }
+        guard let windowInfo = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else { return nil }
+        return frontmostWindowFrame(
+            windowInfo: windowInfo,
+            processIdentifier: processIdentifier
+        )
+    }
+
+    private static func currentMouseLocation() -> CGPoint {
+        CGEvent(source: nil)?.location ?? .zero
+    }
+
+    /// Positive values scroll toward the beginning of a conversation.
+    private static func postScrollWheel(lines: Int32) {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let event = CGEvent(
+                  scrollWheelEvent2Source: source,
+                  units: .line,
+                  wheelCount: 1,
+                  wheel1: lines,
+                  wheel2: 0,
+                  wheel3: 0
+              )
+        else { return }
+        event.location = scrollTargetLocation(
+            windowFrame: frontmostWindowFrame(),
+            mouseLocation: currentMouseLocation()
+        )
+        event.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+        event.post(tap: .cghidEventTap)
     }
 
     private static func openCustomApplication(
@@ -609,9 +836,6 @@ enum KeyboardInjector {
     private static func focusComposer(processIdentifier: pid_t) -> Bool {
         let applicationElement = AXUIElementCreateApplication(processIdentifier)
         for window in applicationWindows(applicationElement) {
-            let windowTitle = axString(window, attribute: kAXTitleAttribute).lowercased()
-            let excludedWindowTerms = ["settings", "preferences", "设置", "偏好设置"]
-            guard !excludedWindowTerms.contains(where: windowTitle.contains) else { continue }
             let candidates = accessibilityTextCandidates(in: window)
             guard let candidateIndex = bestComposerCandidateIndex(
                 candidates.map(\.snapshot),
@@ -831,8 +1055,7 @@ enum KeyboardInjector {
         let value = value.lowercased()
         let terms = [
             "password", "passcode", "secret", "api key", "apikey", "token", "credit card",
-            "search", "find", "filter", "address bar", "settings", "preferences",
-            "密码", "口令", "密钥", "令牌", "银行卡", "搜索", "查找", "筛选", "设置", "偏好",
+            "密码", "口令", "密钥", "令牌", "银行卡",
         ]
         return terms.contains(where: value.contains)
     }
@@ -1042,11 +1265,9 @@ enum KeyboardInjector {
         .lowercased()
 
         let excludedTerms = [
-            "search", "find", "filter", "title", "rename", "api key", "apikey", "token",
-            "password", "secret", "settings", "preferences", "command palette", "address bar",
-            "terminal", "console", "shell", "xterm", "approval", "permission", "code editor", "monaco",
-            "搜索", "查找", "筛选", "标题", "重命名", "密钥", "令牌", "密码", "设置", "偏好",
-            "终端", "控制台", "审批", "权限", "代码编辑器",
+            "title", "rename", "api key", "apikey", "token", "password", "secret",
+            "command palette", "address bar", "approval", "permission", "code editor", "monaco",
+            "标题", "重命名", "密钥", "令牌", "密码", "审批", "权限", "代码编辑器",
         ]
         guard !excludedTerms.contains(where: semanticText.contains) else { return nil }
 
@@ -1058,9 +1279,15 @@ enum KeyboardInjector {
         let supportingTerms = [
             "message", "prompt", "reply", "ask claude", "ask anything", "chat", "提问", "回复",
         ]
+        let explicitlyAllowedTerms = [
+            "search", "find", "filter", "settings", "preferences", "terminal", "console", "shell", "xterm",
+            "搜索", "查找", "筛选", "设置", "偏好", "终端", "控制台",
+        ]
         let hasStrongSemanticMatch = strongTerms.contains(where: semanticText.contains)
         let hasSupportingSemanticMatch = supportingTerms.contains(where: semanticText.contains)
-        guard candidate.role == "AXTextArea" || hasStrongSemanticMatch || hasSupportingSemanticMatch else {
+        let hasExplicitlyAllowedMatch = explicitlyAllowedTerms.contains(where: semanticText.contains)
+        guard candidate.role == "AXTextArea" || hasStrongSemanticMatch || hasSupportingSemanticMatch ||
+                hasExplicitlyAllowedMatch else {
             return nil
         }
 
@@ -1069,6 +1296,8 @@ enum KeyboardInjector {
             score += 120
         } else if hasSupportingSemanticMatch {
             score += 70
+        } else if hasExplicitlyAllowedMatch {
+            score += 80
         }
 
         if let frame = candidate.frame {
@@ -1369,7 +1598,7 @@ enum KeyboardInjector {
         .joined(separator: " ")
     }
 
-    private static func postKey(code: CGKeyCode, flags: CGEventFlags = []) {
+    static func postKey(code: CGKeyCode, flags: CGEventFlags = []) {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)

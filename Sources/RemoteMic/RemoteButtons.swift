@@ -178,6 +178,12 @@ struct CustomKeyboardShortcut: Codable, Equatable {
         return result + localizedKeyLabel(using: localization)
     }
 
+    /// Unmodified navigation keys are safe to repeat while a remote button is held.
+    /// Other shortcuts may trigger destructive or non-idempotent actions.
+    var isRepeatableNavigationKey: Bool {
+        modifierFlags.isEmpty && [51, 123, 124, 125, 126].contains(keyCode)
+    }
+
     private func localizedKeyLabel(using localization: LocalizationStore) -> String {
         switch keyCode {
         case 36: return localization.text("keyboard.key.return")
@@ -280,6 +286,15 @@ struct ConfiguredButtonAction: Codable, Equatable {
     }
 
     static let disabled = ConfiguredButtonAction(action: .disabled, shortcut: nil)
+
+    var allowsSingleClickRepeat: Bool {
+        action.allowsRepeat || (action == .customShortcut && shortcut?.isRepeatableNavigationKey == true)
+    }
+
+    var isDirectionalOrDeleteBackward: Bool {
+        action.isDirectionalOrDeleteBackward || action == .scrollUp || action == .scrollDown ||
+            (action == .customShortcut && shortcut?.isRepeatableNavigationKey == true)
+    }
 }
 
 enum CustomApplicationFocusStrategy: String, Codable, CaseIterable, Identifiable {
@@ -460,10 +475,13 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case arrowDown
     case arrowLeft
     case arrowRight
+    case scrollUp
+    case scrollDown
     case deleteBackward
     case showDesktop
     case contextMenu
     case appSwitcher
+    case switchToPreviousApp
     case volumeUp
     case volumeDown
     case volumeMute
@@ -471,8 +489,13 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     case previousCommandLeft
     case nextCommandRight
     case customShortcut
+    case focusInput
     case openCustomApplication
     case toggleLongRecording
+    case mouseLeftClick
+    case mouseRightClick
+    case mouseMiddleClick
+    case toggleMouseMode
     case openRemoteMic
     case openCodex
     case openClaude
@@ -492,29 +515,32 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
     func displayName(using localization: LocalizationStore) -> String {
         switch self {
         case .disabled: return localization.text("action.disabled")
-        case .escape: return "Escape"
-        case .returnKey: return "Return"
-        case .commandReturn: return "Command-Return"
-        case .shiftReturn: return "Shift-Return"
-        case .commandCopy: return "Command-C"
-        case .commandPaste: return "Command-V"
-        case .commandClose: return "Command-W"
-        case .commandQuit: return "Command-Q"
-        case .commandCut: return "Command-X"
-        case .commandSelectAll: return "Command-A"
-        case .commandUndo: return "Command-Z"
-        case .commandRedo: return "Command-Shift-Z"
-        case .commandFind: return "Command-F"
-        case .commandSave: return "Command-S"
+        case .escape: return localization.text("action.escape")
+        case .returnKey: return localization.text("action.return")
+        case .commandReturn: return localization.text("action.command_return")
+        case .shiftReturn: return localization.text("action.shift_return")
+        case .commandCopy: return localization.text("action.command_copy")
+        case .commandPaste: return localization.text("action.command_paste")
+        case .commandClose: return localization.text("action.command_close")
+        case .commandQuit: return localization.text("action.command_quit")
+        case .commandCut: return localization.text("action.command_cut")
+        case .commandSelectAll: return localization.text("action.command_select_all")
+        case .commandUndo: return localization.text("action.command_undo")
+        case .commandRedo: return localization.text("action.command_redo")
+        case .commandFind: return localization.text("action.command_find")
+        case .commandSave: return localization.text("action.command_save")
         case .commandDelete: return localization.text("action.command_delete")
         case .arrowUp: return localization.text("action.arrow_up")
         case .arrowDown: return localization.text("action.arrow_down")
         case .arrowLeft: return localization.text("action.arrow_left")
         case .arrowRight: return localization.text("action.arrow_right")
+        case .scrollUp: return localization.text("action.scroll_up")
+        case .scrollDown: return localization.text("action.scroll_down")
         case .deleteBackward: return localization.text("action.delete_backspace")
         case .showDesktop: return localization.text("action.show_desktop")
         case .contextMenu: return localization.text("action.context_menu")
-        case .appSwitcher: return "Command-Tab"
+        case .appSwitcher: return localization.text("action.app_switcher")
+        case .switchToPreviousApp: return localization.text("action.switch_to_previous_app")
         case .volumeUp: return localization.text("action.system_volume_up")
         case .volumeDown: return localization.text("action.system_volume_down")
         case .volumeMute: return localization.text("action.system_mute")
@@ -522,8 +548,13 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .previousCommandLeft: return localization.text("action.previous_command_left")
         case .nextCommandRight: return localization.text("action.next_command_right")
         case .customShortcut: return localization.text("action.custom_shortcut")
+        case .focusInput: return localization.text("action.focus_input")
         case .openCustomApplication: return localization.text("action.open_custom_application")
         case .toggleLongRecording: return localization.text("action.toggle_long_recording")
+        case .mouseLeftClick: return localization.text("action.mouse_left_click")
+        case .mouseRightClick: return localization.text("action.mouse_right_click")
+        case .mouseMiddleClick: return localization.text("action.mouse_middle_click")
+        case .toggleMouseMode: return localization.text("action.toggle_mouse_mode")
         case .openRemoteMic: return localization.text("action.open_remote_mic")
         case .openCodex: return localization.text("action.open_codex")
         case .openClaude: return localization.text("action.open_claude")
@@ -565,12 +596,14 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         case .disabled, .escape, .returnKey, .commandReturn, .shiftReturn, .commandCopy,
              .commandPaste, .commandClose, .commandQuit, .commandCut, .commandSelectAll,
              .commandUndo, .commandRedo, .commandFind, .commandSave, .commandDelete,
-             .arrowUp, .arrowDown, .arrowLeft, .arrowRight, .deleteBackward:
+             .arrowUp, .arrowDown, .arrowLeft, .arrowRight, .scrollUp, .scrollDown,
+             .deleteBackward:
             return .basicKeys
-        case .showDesktop, .contextMenu, .appSwitcher, .volumeUp, .volumeDown, .volumeMute,
-             .playPause, .previousCommandLeft, .nextCommandRight, .toggleLongRecording:
+        case .showDesktop, .contextMenu, .appSwitcher, .switchToPreviousApp, .volumeUp, .volumeDown, .volumeMute,
+             .playPause, .previousCommandLeft, .nextCommandRight, .toggleLongRecording,
+             .mouseLeftClick, .mouseRightClick, .mouseMiddleClick:
             return .systemAndMedia
-        case .customShortcut, .openCustomApplication:
+        case .customShortcut, .focusInput, .openCustomApplication, .toggleMouseMode:
             return .custom
         case .openRemoteMic, .openCodex, .openClaude, .openCmux, .openWeChat, .openCursor,
              .openXcode, .openSlack, .openWeCom, .openNeteaseMusic, .openChrome, .openSafari,
@@ -581,7 +614,9 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
 
     var allowsRepeat: Bool {
         ![
+            .switchToPreviousApp,
             .customShortcut,
+            .focusInput,
             .openCustomApplication,
             .commandReturn,
             .shiftReturn,
@@ -601,8 +636,12 @@ enum ButtonAction: String, CaseIterable, Codable, Identifiable {
         ].contains(self) && presetApplication == nil && !isAppInternal
     }
 
+    var isDirectionalOrDeleteBackward: Bool {
+        [.arrowUp, .arrowDown, .arrowLeft, .arrowRight, .deleteBackward].contains(self)
+    }
+
     var isAppInternal: Bool {
-        self == .toggleLongRecording
+        self == .toggleLongRecording || self == .toggleMouseMode
     }
 
     func isEnabled(experimentalContinuousRecordingEnabled: Bool) -> Bool {
@@ -657,10 +696,13 @@ enum HIDPermissionGate {
     static func nextPermissionRequest(
         mappingEnabled: Bool,
         voiceFnTapModeEnabled: Bool = false,
+        voiceKeyMode: VoiceKeyMode = .function,
         inputMonitoringGranted: Bool,
         accessibilityGranted: Bool
     ) -> HIDPermissionRequest {
-        guard mappingEnabled || voiceFnTapModeEnabled else { return .none }
+        guard mappingEnabled || voiceFnTapModeEnabled || voiceKeyMode.requiresAccessibility else {
+            return .none
+        }
         if mappingEnabled, !inputMonitoringGranted { return .inputMonitoring }
         if !accessibilityGranted { return .accessibility }
         return .none

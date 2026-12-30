@@ -19,6 +19,9 @@ enum RemoteMappingLayout {
     static let canvasHeight: CGFloat = 570
     static let remoteSize = CGSize(width: 202, height: 410)
     static let arrowCardGap: CGFloat = 7
+    /// Siri Remote 的原图带有透明边距；等比放大后提升本体可见尺寸，
+    /// 同时保持圆形按键和遥控器外形不变形。
+    static let siriRemoteScale: CGFloat = 1.18
 
     static let buttonPlacements: [RemoteMappingPlacement] = [
         RemoteMappingPlacement(button: .power, side: .left, anchor: UnitPoint(x: 0.386, y: 0.099), targetY: 0.08),
@@ -35,17 +38,42 @@ enum RemoteMappingLayout {
         RemoteMappingPlacement(button: .tv, side: .right, anchor: UnitPoint(x: 0.604, y: 0.569), targetY: 0.94),
     ]
 
-    static let voiceAnchor = UnitPoint(x: 0.630, y: 0.099)
-    static let voiceTargetY: CGFloat = 0.07
+    static let appleButtonPlacements: [RemoteMappingPlacement] = [
+        // Siri Remote 图片是正方形素材，按遥控器实际按钮中心换算到画布坐标。
+        // 左侧只有 6 张卡片，因此使用更宽的垂直间距；右侧还包含固定的语音卡片。
+        RemoteMappingPlacement(button: .power, side: .left, anchor: UnitPoint(x: 0.63, y: 0.128), targetY: 0.09),
+        RemoteMappingPlacement(button: .up, side: .left, anchor: UnitPoint(x: 0.50, y: 0.175), targetY: 0.252),
+        RemoteMappingPlacement(button: .left, side: .left, anchor: UnitPoint(x: 0.32, y: 0.259), targetY: 0.414),
+        RemoteMappingPlacement(button: .back, side: .left, anchor: UnitPoint(x: 0.41, y: 0.400), targetY: 0.576),
+        RemoteMappingPlacement(button: .playPause, side: .left, anchor: UnitPoint(x: 0.41, y: 0.493), targetY: 0.738),
+        RemoteMappingPlacement(button: .mute, side: .left, anchor: UnitPoint(x: 0.41, y: 0.584), targetY: 0.90),
+        RemoteMappingPlacement(button: .right, side: .right, anchor: UnitPoint(x: 0.73, y: 0.259), targetY: 0.2125),
+        RemoteMappingPlacement(button: .ok, side: .right, anchor: UnitPoint(x: 0.50, y: 0.259), targetY: 0.35),
+        RemoteMappingPlacement(button: .down, side: .right, anchor: UnitPoint(x: 0.50, y: 0.347), targetY: 0.4875),
+        RemoteMappingPlacement(button: .tv, side: .right, anchor: UnitPoint(x: 0.59, y: 0.400), targetY: 0.625),
+        RemoteMappingPlacement(button: .volumeUp, side: .right, anchor: UnitPoint(x: 0.59, y: 0.493), targetY: 0.7625),
+        RemoteMappingPlacement(button: .volumeDown, side: .right, anchor: UnitPoint(x: 0.59, y: 0.584), targetY: 0.90),
+    ]
 
-    static func remotePoint(for anchor: UnitPoint, canvasWidth: CGFloat) -> CGPoint {
+    static let voiceAnchor = UnitPoint(x: 0.630, y: 0.099)
+    static let appleVoiceAnchor = UnitPoint(x: 0.50, y: 0.128)
+    // 与右侧 6 张实体按键卡片共同铺满画布，避免底部留下大块空白。
+    static let voiceTargetY: CGFloat = 0.075
+
+    static func remotePoint(
+        for anchor: UnitPoint,
+        canvasWidth: CGFloat,
+        imageScale: CGFloat = 1
+    ) -> CGPoint {
         let remoteOrigin = CGPoint(
             x: canvasWidth / 2 - remoteSize.width / 2,
             y: (canvasHeight - remoteSize.height) / 2
         )
+        let renderedX = 0.5 + (anchor.x - 0.5) * imageScale
+        let renderedY = 0.5 + (anchor.y - 0.5) * imageScale
         return CGPoint(
-            x: remoteOrigin.x + remoteSize.width * anchor.x,
-            y: remoteOrigin.y + remoteSize.height * anchor.y
+            x: remoteOrigin.x + remoteSize.width * renderedX,
+            y: remoteOrigin.y + remoteSize.height * renderedY
         )
     }
 
@@ -93,15 +121,27 @@ struct RemoteMappingCanvas: View {
 
     @Binding var selectedButton: RemoteButton
     let activeButtons: Set<RemoteButton>
+    let supportedButtons: Set<RemoteButton>
+    let usesSiriRemotePhoto: Bool
     let voiceActive: Bool
     let actionSummary: (RemoteButton, ButtonTrigger) -> String
     let onEdit: (RemoteButton, ButtonTrigger) -> Void
 
+    private var visiblePlacements: [RemoteMappingPlacement] {
+        (supportedButtons.contains(.playPause)
+            ? RemoteMappingLayout.appleButtonPlacements
+            : RemoteMappingLayout.buttonPlacements)
+            .filter { supportedButtons.contains($0.button) }
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            let metrics = Metrics(width: geometry.size.width)
+            let metrics = Metrics(
+                width: geometry.size.width,
+                compact: supportedButtons.contains(.playPause)
+            )
             ZStack {
-                MappingRemotePhoto()
+                MappingRemotePhoto(usesSiriRemotePhoto: usesSiriRemotePhoto)
                     .frame(
                         width: RemoteMappingLayout.remoteSize.width,
                         height: RemoteMappingLayout.remoteSize.height
@@ -111,7 +151,7 @@ struct RemoteMappingCanvas: View {
 
                 connectionLines(metrics: metrics)
 
-                ForEach(RemoteMappingLayout.buttonPlacements) { placement in
+                ForEach(visiblePlacements) { placement in
                     mappingCard(placement.button)
                         .frame(width: metrics.cardWidth, height: metrics.cardHeight)
                         .position(
@@ -133,10 +173,13 @@ struct RemoteMappingCanvas: View {
 
     private func connectionLines(metrics: Metrics) -> some View {
         Canvas { context, _ in
-            for placement in RemoteMappingLayout.buttonPlacements {
+            for placement in visiblePlacements {
                 drawConnection(
                     context: &context,
-                    start: metrics.remotePoint(for: placement.anchor),
+                    start: metrics.remotePoint(
+                        for: placement.anchor,
+                        usesSiriRemotePhoto: usesSiriRemotePhoto
+                    ),
                     end: metrics.cardEdgePoint(side: placement.side, targetY: placement.targetY),
                     side: placement.side,
                     selected: selectedButton == placement.button,
@@ -145,7 +188,12 @@ struct RemoteMappingCanvas: View {
             }
             drawConnection(
                 context: &context,
-                start: metrics.remotePoint(for: RemoteMappingLayout.voiceAnchor),
+                start: metrics.remotePoint(
+                    for: usesSiriRemotePhoto
+                        ? RemoteMappingLayout.appleVoiceAnchor
+                        : RemoteMappingLayout.voiceAnchor,
+                    usesSiriRemotePhoto: usesSiriRemotePhoto
+                ),
                 end: metrics.cardEdgePoint(side: .right, targetY: RemoteMappingLayout.voiceTargetY),
                 side: .right,
                 selected: voiceActive,
@@ -323,10 +371,11 @@ struct RemoteMappingCanvas: View {
     private struct Metrics {
         let width: CGFloat
         let cardWidth: CGFloat
-        let cardHeight: CGFloat = 72
+        let cardHeight: CGFloat
 
-        init(width: CGFloat) {
+        init(width: CGFloat, compact: Bool) {
             self.width = width
+            cardHeight = compact ? 64 : 72
             cardWidth = RemoteMappingLayout.cardWidth(for: width)
         }
 
@@ -345,19 +394,33 @@ struct RemoteMappingCanvas: View {
             )
         }
 
-        func remotePoint(for anchor: UnitPoint) -> CGPoint {
+        func remotePoint(
+            for anchor: UnitPoint,
+            usesSiriRemotePhoto: Bool
+        ) -> CGPoint {
             RemoteMappingLayout.remotePoint(
                 for: anchor,
-                canvasWidth: width
+                canvasWidth: width,
+                imageScale: usesSiriRemotePhoto
+                    ? RemoteMappingLayout.siriRemoteScale
+                    : 1
             )
         }
     }
 }
 
 private enum MappingRemoteImageResource {
-    static let image: NSImage? = {
+    static let xiaomiImage: NSImage? = {
         guard let url = Bundle.main.url(
             forResource: "RC003-remote-photo",
+            withExtension: "png"
+        ) else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+
+    static let siriImage: NSImage? = {
+        guard let url = Bundle.main.url(
+            forResource: "SiriRemote-photo",
             withExtension: "png"
         ) else { return nil }
         return NSImage(contentsOf: url)
@@ -365,12 +428,17 @@ private enum MappingRemoteImageResource {
 }
 
 private struct MappingRemotePhoto: View {
+    let usesSiriRemotePhoto: Bool
+
     var body: some View {
         Group {
-            if let photo = MappingRemoteImageResource.image {
+            if let photo = usesSiriRemotePhoto
+                ? MappingRemoteImageResource.siriImage
+                : MappingRemoteImageResource.xiaomiImage {
                 Image(nsImage: photo)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .scaleEffect(RemoteMappingLayout.siriRemoteScale)
             } else {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(.quaternary)

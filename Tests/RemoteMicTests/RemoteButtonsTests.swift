@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import CryptoKit
 import Foundation
 import Testing
@@ -6,6 +7,107 @@ import Testing
 
 @Suite("Remote buttons")
 struct RemoteButtonsTests {
+    @Test func hidDiscoveryWatchdogPerformsAtMostTwoRebuildsAndResetsOnReport() {
+        let scheduler = RemoteButtonsTestScheduler()
+        let watchdog = HIDDiscoveryRecoveryWatchdog(scheduler: scheduler)
+        var waiting = true
+        var rebuildAttempts: [Int] = []
+
+        func schedule() {
+            watchdog.schedule(
+                isWaiting: { waiting },
+                rebuild: { attempt in
+                    rebuildAttempts.append(attempt)
+                    schedule()
+                }
+            )
+        }
+
+        schedule()
+        scheduler.advance(toMilliseconds: 2_000)
+        scheduler.advance(toMilliseconds: 4_000)
+        scheduler.advance(toMilliseconds: 6_000)
+        #expect(rebuildAttempts == [1, 2])
+        #expect(watchdog.attempt == 2)
+
+        watchdog.handleReport(accepted: true)
+        #expect(watchdog.attempt == 0)
+        waiting = false
+        schedule()
+        scheduler.advance(toMilliseconds: 8_000)
+        #expect(rebuildAttempts == [1, 2])
+    }
+
+    @Test func voiceKeyModesMapToExpectedPhysicalKeys() {
+        #expect(VoiceKeyMode.function.keyCode == 63)
+        #expect(VoiceKeyMode.leftCommand.keyCode == KeyboardInjector.leftCommandKeyCode)
+        #expect(VoiceKeyMode.rightCommand.keyCode == KeyboardInjector.rightCommandKeyCode)
+        #expect(!VoiceKeyMode.function.requiresAccessibility)
+        #expect(VoiceKeyMode.leftCommand.requiresAccessibility)
+    }
+
+    @Test func backOnlyModeEmitsDeleteBackwardWhenCustomMappingIsDisabled() throws {
+        let suiteName = "RemoteButtonsTests.backOnly.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.customMappingEnabled = false
+        let profileID = try #require(settings.selectedRemoteProfileID)
+        var actions: [(RemoteButton, ButtonTrigger, ConfiguredButtonAction)] = []
+        let monitor = HIDRemoteMonitor(
+            settings: settings,
+            profileID: profileID,
+            ownsEventSuppressor: false,
+            runtimePermissions: { true },
+            actionPerformer: { button, trigger, action in
+                actions.append((button, trigger, action))
+                return true
+            }
+        )
+        monitor.connectSimulatedDevice(fingerprint: "back-only", profileID: profileID)
+        let report = Data([UInt8(RemoteButton.back.hidUsage), 0, 0, 0, 0, 0])
+        monitor.handleSimulatedBackOnlyReport(reportID: 1, data: report)
+        monitor.handleSimulatedBackOnlyReport(reportID: 1, data: Data(repeating: 0, count: 6))
+        monitor.handleSimulatedBackOnlyReport(
+            reportID: 1,
+            data: Data([UInt8(RemoteButton.ok.hidUsage), 0, 0, 0, 0, 0])
+        )
+
+        #expect(actions.count == 1)
+        #expect(actions.first?.0 == .back)
+        #expect(actions.first?.1 == .singleClick)
+        #expect(actions.first?.2.action == .deleteBackward)
+        monitor.stop()
+    }
+
+    @Test func voiceKeyModesPostMatchingModifierFlags() {
+        var posted: [(CGKeyCode, Bool, CGEventFlags)] = []
+        let poster: KeyboardInjector.KeyStatePoster = { code, pressed, flags in
+            posted.append((code, pressed, flags))
+            return true
+        }
+        #expect(KeyboardInjector.setVoiceKeyPressed(
+            mode: .leftCommand, isPressed: true, accessibilityTrusted: { true }, keyStatePoster: poster
+        ))
+        #expect(KeyboardInjector.setVoiceKeyPressed(
+            mode: .leftCommand, isPressed: false, accessibilityTrusted: { true }, keyStatePoster: poster
+        ))
+        #expect(posted[0].0 == KeyboardInjector.leftCommandKeyCode)
+        #expect(posted[0].2.contains(.maskCommand))
+        #expect(posted[1].0 == KeyboardInjector.leftCommandKeyCode)
+        #expect(posted[1].2.isEmpty)
+    }
+
+    @Test func rapidPressOptInClearsNonRepeatableReleaseLatch() {
+        let monitor = HIDRemoteMonitor(
+            settings: AppSettings(defaults: UserDefaults(suiteName: "RemoteMicTests.rapid.\(UUID().uuidString)")!),
+            actionPerformer: { _, _, _ in true }
+        )
+        #expect(monitor.shouldAcceptRawPress(button: .ok, action: .customShortcut, allowsRapidPress: true))
+        #expect(monitor.shouldAcceptRawPress(button: .ok, action: .customShortcut, allowsRapidPress: true))
+        monitor.stop()
+    }
+
     @Test func exclusiveHIDAccessUsesASeparateUserFacingFailure() {
         #expect(HIDRemoteMonitor.deviceOpenFailureMessageKey(
             result: kIOReturnExclusiveAccess,
@@ -215,6 +317,8 @@ struct RemoteButtonsTests {
         #expect(ButtonAction.commandClose.category == .basicKeys)
         #expect(ButtonAction.commandUndo.category == .basicKeys)
         #expect(ButtonAction.commandDelete.category == .basicKeys)
+        #expect(ButtonAction.scrollUp.category == .basicKeys)
+        #expect(ButtonAction.scrollDown.category == .basicKeys)
         #expect(ButtonAction.volumeUp.category == .systemAndMedia)
         #expect(ButtonAction.previousCommandLeft.category == .systemAndMedia)
         #expect(ButtonAction.nextCommandRight.category == .systemAndMedia)
@@ -224,8 +328,9 @@ struct RemoteButtonsTests {
         #expect(Set(ButtonAction.allCases.map(\.category)) == Set(ButtonActionCategory.allCases))
     }
 
-    @Test func customShortcutsNeverRepeatWhileNavigationActionsStillCan() {
+    @Test func customShortcutsRepeatOnlyForUnmodifiedNavigationKeys() {
         #expect(!ButtonAction.customShortcut.allowsRepeat)
+        #expect(!ButtonAction.focusInput.allowsRepeat)
         #expect(!ButtonAction.commandReturn.allowsRepeat)
         #expect(!ButtonAction.shiftReturn.allowsRepeat)
         #expect(!ButtonAction.commandCopy.allowsRepeat)
@@ -242,8 +347,116 @@ struct RemoteButtonsTests {
         #expect(!ButtonAction.previousCommandLeft.allowsRepeat)
         #expect(!ButtonAction.nextCommandRight.allowsRepeat)
         #expect(ButtonAction.arrowUp.allowsRepeat)
+        #expect(ButtonAction.scrollUp.allowsRepeat)
+        #expect(ButtonAction.scrollDown.allowsRepeat)
         #expect(ButtonAction.volumeDown.allowsRepeat)
         #expect(ButtonAction.deleteBackward.allowsRepeat)
+        let left = CustomKeyboardShortcut(keyCode: 123, modifierFlags: [], keyLabel: "←")
+        let backspace = CustomKeyboardShortcut(keyCode: 51, modifierFlags: [], keyLabel: "⌫")
+        let commandLeft = CustomKeyboardShortcut(keyCode: 123, modifierFlags: [.command], keyLabel: "←")
+        #expect(left.isRepeatableNavigationKey)
+        #expect(backspace.isRepeatableNavigationKey)
+        #expect(!commandLeft.isRepeatableNavigationKey)
+        #expect(ConfiguredButtonAction(action: .customShortcut, shortcut: left).allowsSingleClickRepeat)
+        #expect(ConfiguredButtonAction(action: .customShortcut, shortcut: backspace).allowsSingleClickRepeat)
+        #expect(!ConfiguredButtonAction(action: .customShortcut, shortcut: commandLeft).allowsSingleClickRepeat)
+    }
+
+    @Test func focusInputActionUsesInjectedComposerFocuser() {
+        var callbackValue: Bool?
+        #expect(KeyboardInjector.send(
+            .focusInput,
+            frontmostComposerFocuser: { completion in
+                callbackValue = true
+                completion(true)
+                return true
+            },
+            accessibilityTrusted: { true }
+        ))
+        #expect(callbackValue == true)
+
+        callbackValue = nil
+        #expect(!KeyboardInjector.send(
+            .focusInput,
+            frontmostComposerFocuser: { completion in
+                callbackValue = false
+                completion(false)
+                return false
+            },
+            accessibilityTrusted: { false }
+        ))
+        #expect(callbackValue == nil)
+    }
+
+    @Test func scrollActionsPostLineWheelTicksInsteadOfArrowKeys() {
+        var scrolled: [Int32] = []
+        var posted: [(CGKeyCode, CGEventFlags)] = []
+
+        #expect(KeyboardInjector.send(
+            .scrollUp,
+            accessibilityTrusted: { true },
+            keyPoster: { posted.append(($0, $1)) },
+            scrollPoster: { scrolled.append($0) }
+        ))
+        #expect(scrolled == [KeyboardInjector.scrollLineCount])
+        #expect(posted.isEmpty)
+
+        scrolled.removeAll()
+        #expect(KeyboardInjector.send(
+            .scrollDown,
+            accessibilityTrusted: { true },
+            keyPoster: { posted.append(($0, $1)) },
+            scrollPoster: { scrolled.append($0) }
+        ))
+        #expect(scrolled == [-KeyboardInjector.scrollLineCount])
+        #expect(posted.isEmpty)
+
+        scrolled.removeAll()
+        #expect(!KeyboardInjector.send(
+            .scrollUp,
+            accessibilityTrusted: { false },
+            scrollPoster: { scrolled.append($0) }
+        ))
+        #expect(scrolled.isEmpty)
+    }
+
+    @Test func scrollEventsTargetTheFrontmostWindowOrCursorFallback() {
+        let cursor = CGPoint(x: 12, y: 34)
+        #expect(KeyboardInjector.scrollTargetLocation(
+            windowFrame: CGRect(x: 100, y: 200, width: 800, height: 600),
+            mouseLocation: cursor
+        ) == CGPoint(x: 500, y: 500))
+        #expect(KeyboardInjector.scrollTargetLocation(
+            windowFrame: nil,
+            mouseLocation: cursor
+        ) == cursor)
+
+        func entry(processIdentifier: pid_t, layer: Int, bounds: CGRect) -> [String: Any] {
+            [
+                kCGWindowOwnerPID as String: NSNumber(value: processIdentifier),
+                kCGWindowLayer as String: NSNumber(value: layer),
+                kCGWindowBounds as String: [
+                    "X": bounds.origin.x,
+                    "Y": bounds.origin.y,
+                    "Width": bounds.width,
+                    "Height": bounds.height,
+                ] as NSDictionary,
+            ]
+        }
+        let windows: [[String: Any]] = [
+            entry(processIdentifier: 501, layer: 0, bounds: CGRect(x: 0, y: 0, width: 400, height: 300)),
+            entry(processIdentifier: 501, layer: 0, bounds: CGRect(x: 100, y: 50, width: 1_200, height: 800)),
+            entry(processIdentifier: 501, layer: 25, bounds: CGRect(x: 0, y: 0, width: 2_000, height: 2_000)),
+            entry(processIdentifier: 777, layer: 0, bounds: CGRect(x: 0, y: 0, width: 1_600, height: 1_200)),
+        ]
+        #expect(KeyboardInjector.frontmostWindowFrame(
+            windowInfo: windows,
+            processIdentifier: 501
+        ) == CGRect(x: 100, y: 50, width: 1_200, height: 800))
+        #expect(KeyboardInjector.frontmostWindowFrame(
+            windowInfo: windows,
+            processIdentifier: 999
+        ) == nil)
     }
 
     @Test func hidReportsRouteOnlyToTheirActivePhysicalRemote() {
@@ -318,7 +531,8 @@ struct RemoteButtonsTests {
     @Test func navigationRepeatStopsOnlyWhileRemoteMicIsFrontmost() throws {
         let remoteMic = PresetApplication.remoteMic.bundleIdentifier
         for action in [
-            ButtonAction.arrowUp, .arrowDown, .arrowLeft, .arrowRight, .deleteBackward,
+            ButtonAction.arrowUp, .arrowDown, .arrowLeft, .arrowRight, .scrollUp, .scrollDown,
+            .deleteBackward,
         ] {
             #expect(!HIDRemoteMonitor.shouldRepeat(
                 action: action,
@@ -474,6 +688,44 @@ struct RemoteButtonsTests {
         #expect(posted[9].2.isEmpty)
     }
 
+    @Test func previousAppActionPostsOneCompleteTap() {
+        var posted: [(CGKeyCode, Bool, CGEventFlags)] = []
+        #expect(KeyboardInjector.send(
+            .switchToPreviousApp,
+            accessibilityTrusted: { true },
+            keyPoster: { _, _ in Issue.record("Must send explicit key states") },
+            keyStatePoster: {
+                posted.append(($0, $1, $2))
+                return true
+            }
+        ))
+        #expect(posted.map(\.0) == [55, 48, 48, 55])
+        #expect(posted.map(\.1) == [true, true, false, false])
+        #expect(posted.map(\.2) == [.maskCommand, .maskCommand, .maskCommand, []])
+    }
+
+    @Test(arguments: 0..<4)
+    func previousAppActionAlwaysAttemptsRelease(failureIndex: Int) {
+        var posted: [(CGKeyCode, Bool, CGEventFlags)] = []
+        #expect(!KeyboardInjector.switchToPreviousApp(
+            keyStatePoster: {
+                posted.append(($0, $1, $2))
+                return posted.count - 1 != failureIndex
+            },
+            diagnosticLogger: { _ in }
+        ))
+        #expect(posted.last?.0 == KeyboardInjector.leftCommandKeyCode)
+        #expect(posted.last?.1 == false)
+        #expect(posted.last?.2.isEmpty == true)
+    }
+
+    @Test func previousAppActionIsNonRepeatingAndLocalized() {
+        #expect(ButtonAction.switchToPreviousApp.category == .systemAndMedia)
+        #expect(!ButtonAction.switchToPreviousApp.allowsRepeat)
+        let localization = LocalizationStore(settings: AppSettings(defaults: .standard))
+        #expect(!ButtonAction.switchToPreviousApp.displayName(using: localization).isEmpty)
+    }
+
     @Test func appSwitcherRemoteControlsNavigateConfirmAndReportFinalFrontmostApp() throws {
         let suiteName = "RemoteButtonsTests.appSwitcherControls.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -612,10 +864,17 @@ struct RemoteButtonsTests {
             .customShortcut,
             shortcut: shortcut,
             accessibilityTrusted: { true },
-            keyPoster: { posted = ($0, $1) }
+            keyPoster: { posted = ($0, $1) },
+            shortcutEventPoster: { event in
+                if event.type == .keyDown {
+                    posted = (CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)), event.flags)
+                }
+                return true
+            },
+            shortcutHardwareFlags: { [] }
         ))
         #expect(posted?.0 == 40)
-        #expect(posted?.1 == [.maskControl, .maskAlternate])
+        #expect(posted?.1.contains([.maskControl, .maskAlternate]) == true)
 
         posted = nil
         #expect(!KeyboardInjector.send(
@@ -944,7 +1203,7 @@ struct RemoteButtonsTests {
         ]
 
         #expect(KeyboardInjector.bestComposerCandidateIndex(candidates, windowFrame: windowFrame) == 2)
-        #expect(KeyboardInjector.composerCandidateScore(candidates[0], windowFrame: windowFrame) == nil)
+        #expect(KeyboardInjector.composerCandidateScore(candidates[0], windowFrame: windowFrame) != nil)
         #expect(KeyboardInjector.composerCandidateScore(candidates[1], windowFrame: windowFrame) == nil)
 
         let terminal = KeyboardInjector.AccessibilityTextCandidate(
@@ -958,7 +1217,20 @@ struct RemoteButtonsTests {
             frame: CGRect(x: 50, y: 200, width: 900, height: 500),
             enabled: true
         )
-        #expect(KeyboardInjector.composerCandidateScore(terminal, windowFrame: windowFrame) == nil)
+        #expect(KeyboardInjector.composerCandidateScore(terminal, windowFrame: windowFrame) != nil)
+
+        let settingsField = KeyboardInjector.AccessibilityTextCandidate(
+            role: "AXTextField",
+            identifier: "settings-value",
+            title: "Settings",
+            description: "Preferences",
+            help: "",
+            placeholder: "Value",
+            context: "",
+            frame: CGRect(x: 100, y: 500, width: 700, height: 36),
+            enabled: true
+        )
+        #expect(KeyboardInjector.composerCandidateScore(settingsField, windowFrame: windowFrame) != nil)
     }
 
     @Test func codexComposerSemanticsAndTraversalPriorityReachTheVisibleEditor() {
@@ -2344,6 +2616,46 @@ struct RemoteButtonsTests {
         suppressor.arm(button: .tv, edge: .up)
         #expect(suppressor.handle(type: .keyUp, event: up))
         #expect(!suppressor.handle(type: .keyDown, event: down))
+    }
+
+    @Test func seizedTVConfiguredActionSuppressesNativePunctuationEvent() throws {
+        let suiteName = "RemoteButtonsTests.tvSeizedSuppression.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.customMappingEnabled = true
+        let profileID = try #require(settings.selectedRemoteProfileID)
+        settings.setAction(.openCustomApplication, for: .tv)
+
+        let suppressor = KeyboardEventSuppressor()
+        var performed: [ConfiguredButtonAction] = []
+        let monitor = HIDRemoteMonitor(
+            settings: settings,
+            profileID: profileID,
+            eventSuppressor: suppressor,
+            ownsEventSuppressor: false,
+            scheduler: RemoteButtonsTestScheduler(),
+            runtimePermissions: { true },
+            actionPerformer: { _, _, configured in
+                performed.append(configured)
+                return true
+            },
+            frontmostBundleIdentifier: { "com.tencent.xinWeChat" }
+        )
+        monitor.connectSimulatedDevice(fingerprint: "tv-seized", profileID: profileID, isSeized: true)
+        defer { monitor.disconnectSimulatedDevice() }
+
+        monitor.handleSimulatedReport(
+            reportID: 1,
+            data: Data([UInt8(RemoteButton.tv.hidUsage), 0, 0, 0, 0, 0])
+        )
+        let down = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 10, keyDown: true))
+        #expect(suppressor.handle(type: .keyDown, event: down))
+        #expect(performed == [ConfiguredButtonAction(action: .openCustomApplication, shortcut: nil)])
+
+        monitor.handleSimulatedReport(reportID: 1, data: Data(repeating: 0, count: 6))
+        let up = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 10, keyDown: false))
+        #expect(suppressor.handle(type: .keyUp, event: up))
     }
 
     @Test func nativeKeyAutoRepeatIsSuppressedUntilEveryRemoteReleases() throws {

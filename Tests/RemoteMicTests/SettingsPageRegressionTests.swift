@@ -92,6 +92,38 @@ struct SettingsPageRegressionTests {
         #expect(settingsSource.contains("Image(systemName: icon)"))
     }
 
+    @Test func compatibilityDriverHasInlineInstallAndUninstallControls() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let settingsSource = try String(
+            contentsOf: root.appendingPathComponent("Sources/RemoteMic/SettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(settingsSource.contains("model.installDoubaoDriver()"))
+        #expect(settingsSource.contains("model.uninstallDoubaoDriver()"))
+        #expect(settingsSource.contains("driver_operation_failed"))
+    }
+
+    @Test func loginItemPreferenceUsesNativeServiceAndHasRecoveryCopy() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let serviceSource = try String(
+            contentsOf: root.appendingPathComponent("Sources/RemoteMic/LoginItemService.swift"),
+            encoding: .utf8
+        )
+        let settingsSource = try String(
+            contentsOf: root.appendingPathComponent("Sources/RemoteMic/SettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(serviceSource.contains("SMAppService.mainApp"))
+        #expect(settingsSource.contains("about.preferences.launch_at_login"))
+        #expect(settingsSource.contains("openLoginItemsSettings"))
+    }
+
     @Test func mappingSelectionStaysOnTheEditedButtonWhileLocked() {
         #expect(MappingSelectionPolicy.selection(
             current: .home,
@@ -178,7 +210,32 @@ struct SettingsPageRegressionTests {
         #expect(leftEnd == CGPoint(x: cardWidth, y: RemoteMappingLayout.canvasHeight / 2))
         #expect(rightEnd == CGPoint(x: canvasWidth - cardWidth, y: RemoteMappingLayout.canvasHeight / 2))
         #expect(RemoteMappingLayout.voiceAnchor == UnitPoint(x: 0.630, y: 0.099))
+        #expect(RemoteMappingLayout.appleButtonPlacements.count == 12)
+        #expect(!RemoteMappingLayout.appleButtonPlacements.contains { $0.button == .home || $0.button == .menu })
+        #expect(RemoteMappingLayout.appleVoiceAnchor == UnitPoint(x: 0.50, y: 0.128))
+        #expect(RemoteMappingLayout.siriRemoteScale > 1)
         #expect(RemoteMappingLayout.cardWidth(for: canvasWidth) == 300)
+
+        let appleLeftTargets = RemoteMappingLayout.appleButtonPlacements
+            .filter { $0.side == .left }
+            .map(\.targetY)
+        let appleRightTargets = RemoteMappingLayout.appleButtonPlacements
+            .filter { $0.side == .right }
+            .map(\.targetY)
+        #expect(appleLeftTargets.last == 0.90)
+        #expect(appleRightTargets.last == 0.90)
+        #expect((appleLeftTargets[1] - appleLeftTargets[0]) > (appleRightTargets[1] - appleRightTargets[0]))
+
+        let unscaledPower = RemoteMappingLayout.remotePoint(
+            for: RemoteMappingLayout.appleButtonPlacements[0].anchor,
+            canvasWidth: canvasWidth
+        )
+        let scaledPower = RemoteMappingLayout.remotePoint(
+            for: RemoteMappingLayout.appleButtonPlacements[0].anchor,
+            canvasWidth: canvasWidth,
+            imageScale: RemoteMappingLayout.siriRemoteScale
+        )
+        #expect(scaledPower.x > unscaledPower.x)
 
         let menuPlacement = try #require(placements.first { $0.button == .menu })
         let tvPlacement = try #require(placements.first { $0.button == .tv })
@@ -288,7 +345,7 @@ struct SettingsPageRegressionTests {
         #expect(!mappingCanvasSource.contains("size: 10"))
         #expect(!mappingCanvasSource.contains("size: 11"))
         #expect(!mappingCanvasSource.contains("minimumScaleFactor"))
-        #expect(source.range(of: "MappingRemotePhoto()")!.lowerBound < source.range(of: "connectionLines(metrics: metrics)")!.lowerBound)
+        #expect(source.range(of: "MappingRemotePhoto(")!.lowerBound < source.range(of: "connectionLines(metrics: metrics)")!.lowerBound)
 
         let voiceFnToggle = "Toggle(\"connection.voice_fn_tap.enabled\""
         #expect(source.components(separatedBy: voiceFnToggle).count == 2)

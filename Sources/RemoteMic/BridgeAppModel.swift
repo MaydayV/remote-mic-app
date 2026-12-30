@@ -20,6 +20,47 @@ enum BluetoothVoiceStopPolicy {
     }
 }
 
+enum HIDMappingRecoveryPolicy {
+    /// HID services may lag Bluetooth readiness after wake. Keep retries
+    /// finite and back off so a missing/unsupported device cannot spin.
+    static let retryDelays: [TimeInterval] = [0.5, 1, 2, 4, 8]
+
+    static func retryDelay(
+        forAttempt attempt: Int,
+        started: Bool,
+        readyBridgeCount: Int,
+        hasMatchingServices: Bool
+    ) -> TimeInterval? {
+        guard started, readyBridgeCount > 0, !hasMatchingServices,
+              retryDelays.indices.contains(attempt) else { return nil }
+        return retryDelays[attempt]
+    }
+
+    /// A missing HID service is usually a discovery timing issue (for example
+    /// after wake), not a failed mapping write. Keep the user's Fn-tap choice
+    /// while the bounded recovery loop waits for macOS to expose the service.
+    static func shouldPreserveFnTapPreferenceAfterMappingFailure(
+        hasMatchingServices: Bool
+    ) -> Bool {
+        !hasMatchingServices
+    }
+}
+
+enum SiriRemoteVoiceFallbackPolicy {
+    static let initialGracePeriod: TimeInterval = 0.35
+    static let remoteFreshWindow: TimeInterval = 0.30
+
+    static func shouldUseBuiltin(
+        now: Date,
+        voiceStartedAt: Date,
+        lastRemoteAudioAt: Date?
+    ) -> Bool {
+        guard now.timeIntervalSince(voiceStartedAt) >= initialGracePeriod else { return false }
+        guard let lastRemoteAudioAt else { return true }
+        return now.timeIntervalSince(lastRemoteAudioAt) >= remoteFreshWindow
+    }
+}
+
 /// The onboarding view only needs to know that audio has arrived once per voice session.
 /// Keeping the monotonically increasing sample counter for diagnostics while publishing this
 /// edge-triggered receipt avoids invalidating the whole SwiftUI tree for every audio packet.
@@ -37,12 +78,17 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     private static let longRecordingCloseTimeout: TimeInterval = 2
 
     let settings: AppSettings
+    let loginItemService: LoginItemService
 
     @Published private(set) var connectionStatus = LocalizedMessage("bluetooth.status.initializing")
     @Published private(set) var hidStatus = LocalizedMessage("button_mapping.status.disabled")
     @Published private(set) var audioStatus = LocalizedMessage("audio.output.none_selected")
     @Published private(set) var doubaoAudioStatus = LocalizedMessage("audio.compatibility.checking")
+    @Published private(set) var doubaoDriverState: DoubaoDriverState = .notInstalled
+    @Published private(set) var isDoubaoDriverOperationRunning = false
+    @Published private(set) var doubaoDriverOperationFailed = false
     @Published private(set) var isStreaming = false
+    @Published private(set) var isMouseModeActive = false
     @Published private(set) var isConnected = false
     @Published private(set) var isVoiceTriggerEnabled = false
     @Published private(set) var activeRemoteButtons = Set<RemoteButton>()
@@ -60,6 +106,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     @Published private(set) var voiceShortcutStatus = LocalizedMessage("voice_button.status.preparing")
 
     private let audioOutput = VirtualAudioOutput()
+    private let karaokeAudioOutput = VirtualAudioOutput()
     /// 小米遥控器后端适配层（事件镜像；小米链路仍由本类直接管理）
     private let xiaomiRemoteBackend = XiaomiRemoteBackend()
     /// Siri Remote 后端（设置页选择后启用；底层连接可并存，同一时刻只接收所选后端的语音）
@@ -72,7 +119,29 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     @Published private(set) var siriRemoteBatteryLevel: Int?
     /// Siri Remote 是否已连接（后端检测到遥控器 HID 设备）
     @Published private(set) var isSiriRemoteConnected = false
+    /// 原生 Siri 语音捕获的系统 HCI 调试开关状态。
+    @Published private(set) var isSiriRemoteNativeMicConfigured = false
+    @Published private(set) var isSiriRemotePacketLoggerAvailable = false
+    /// 上游 Apple Remote 音频 Helper/HCI 管线是否已建立 IPC。
+    @Published private(set) var isSiriRemoteUpstreamAudioReady = false
+    @Published private(set) var siriRemoteUpstreamAudioStatus = "not_started"
+    @Published private(set) var isSiriRemoteNativeMicCaptureRunning = false
+    @Published private(set) var isSiriRemoteBuiltinMicFallbackRunning = false
+    @Published private(set) var isSiriRemoteNativeMicSetupRunning = false
+    @Published private(set) var siriRemoteNativeMicSetupFailed = false
+    private var siriRemoteVoiceStartedAt: Date?
+    private var siriRemoteLastAudioAt: Date?
+    private var siriRemoteUsingBuiltinMicFallbackForVoice = false
     private let voiceFunctionMapper = RemoteVoiceFunctionMapper()
+    private lazy var mouseModeController: MouseModeController = {
+        let controller = MouseModeController()
+        controller.onStateChange = { [weak self] active in
+            self?.isMouseModeActive = active
+            self?.hidMonitors.values.forEach { $0.flushInFlightInputState() }
+            self?.discoveryHIDMonitor?.flushInFlightInputState()
+        }
+        return controller
+    }()
     private lazy var voiceInputDestinationCoordinator = VoiceInputDestinationCoordinator(
         onStateChange: { [weak self] state in
             self?.handleVoiceInputDestinationState(state)
@@ -84,7 +153,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         },
         setFunctionKeyPressed: { KeyboardInjector.setFunctionKeyPressed($0) },
         enqueueAudioWithSampleRate: { [weak self] samples, sampleRate in
-            _ = self?.audioOutput.enqueue(samples: samples, sampleRate: sampleRate)
+            _ = self?.enqueueVoiceAudio(samples: samples, sampleRate: sampleRate)
         },
         drainAudio: { [weak self] completion in
             guard let self else {
@@ -97,6 +166,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             self?.handleVoiceFnTapFailure(failure)
         }
     )
+    private lazy var preferredInputSourceMonitor = PreferredInputSourceMonitor(
+        voiceTool: { [weak self] in self?.settings.onboardingVoiceTool ?? .other }
+    )
+    private var voiceKeyIsHeld = false
+    private var heldVoiceKeyMode: VoiceKeyMode?
     private var testToneGeneration = 0
     private var voiceSessionStartedAt: Date?
     private var voiceSessionUsageSource: UsageEventSource?
@@ -127,9 +201,16 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     private var discoveryHIDMonitor: HIDRemoteMonitor?
     private var hidPowerKeySuppressed = false
     private var hidAllowedLocationIDs: Set<UInt32>?
+    private var systemRemoteRuntimeState = SystemRemoteRuntimeLifecycleState()
+    private var remoteWakeResumeWorkItem: DispatchWorkItem?
+    private static let remoteWakeResumeGrace: TimeInterval = 15
+    private let isUserVisibleWake: () -> Bool
     private var started = false
     private var terminationObserver: NSObjectProtocol?
     private var completedUpdateHIDRecoveryWorkItem: DispatchWorkItem?
+    private var hidMappingRecoveryWorkItem: DispatchWorkItem?
+    private var hidMappingRecoveryAttempt = 0
+    private var hidMappingRecoveryGeneration: UInt64 = 0
     private let audioPreparationQueue = DispatchQueue(label: "RemoteMic.audioPreparation", qos: .userInitiated)
     private var audioStartupGeneration: UInt64 = 0
     private var audioDeviceRefreshGeneration: UInt64 = 0
@@ -140,29 +221,99 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     private var audioRecoveryGeneration: UInt64 = 0
     private var virtualAudioReleaseGeneration: UInt64 = 0
     private var pendingVirtualAudioRelease: (generation: UInt64, reason: String)?
+    private let virtualAudioKeepAliveEnabled: Bool
+    private var onDemandVirtualAudioReleaseWorkItem: DispatchWorkItem?
+    private var onDemandVirtualAudioReleaseGeneration: UInt64 = 0
+    static let onDemandVirtualAudioReleaseDelay: TimeInterval = 2.0
     private var systemAudioSuspensionState = SystemAudioSuspensionState()
     private var managedDefaultInputTransition: ManagedDefaultInputTransition?
+    private var bluetoothWakeRecoveryPending = false
     private lazy var audioHardwareListener: AudioObjectPropertyListenerBlock = { [weak self] count, addresses in
         let properties = Self.audioHardwarePropertyNames(count: count, addresses: addresses)
         self?.scheduleAudioRecovery(reason: "hardware_change", details: "properties=\(properties)")
     }
 
+    var isVirtualAudioKeepAliveEnabled: Bool {
+        virtualAudioKeepAliveEnabled
+    }
+
     init(
         settings: AppSettings = AppSettings(),
-        initialAudioDevices: [AudioDeviceInfo] = []
+        initialAudioDevices: [AudioDeviceInfo] = [],
+        virtualAudioKeepAliveEnabled: Bool =
+            ProcessInfo.processInfo.arguments.contains("--virtual-audio-keep-alive") ||
+            UserDefaults.standard.bool(forKey: "VirtualAudioKeepAliveEnabled"),
+        isUserVisibleWake: @escaping () -> Bool = { SystemWakeEnvironment.isUserVisibleWake },
+        loginItemService: LoginItemService = LoginItemService()
     ) {
         self.settings = settings
+        self.loginItemService = loginItemService
+        self.virtualAudioKeepAliveEnabled = virtualAudioKeepAliveEnabled
+        self.isUserVisibleWake = isUserVisibleWake
         activeBackendKind = RemoteBackendKind(rawValue: settings.activeBackendKindRawValue)
             ?? .xiaomi
         audioDevices = initialAudioDevices
+        doubaoDriverState = DoubaoDriverManager.currentState()
+        let nativeAvailability = SiriRemoteNativeMicCapture.availability()
+        isSiriRemoteNativeMicConfigured = nativeAvailability.traceConfigured
+        isSiriRemotePacketLoggerAvailable = nativeAvailability.packetLoggerAvailable
         audioOutput.onConfigurationChange = { [weak self] in
             self?.scheduleAudioRecovery(reason: "engine_configuration_change")
         }
     }
 
+    func setSiriRemoteNativeMicConfigured(_ enabled: Bool) {
+        guard !isSiriRemoteNativeMicSetupRunning else { return }
+        isSiriRemoteNativeMicSetupRunning = true
+        siriRemoteNativeMicSetupFailed = false
+        AppLogger.shared.write("SIRI REMOTE native mic setup requested enabled=\(enabled)")
+        SiriRemoteNativeMicSetup.setEnabled(enabled) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isSiriRemoteNativeMicSetupRunning = false
+                switch result {
+                case .success:
+                    self.refreshSiriRemoteNativeMicAvailability()
+                    MainActor.assumeIsolated {
+                        self.siriRemoteBackend.refreshNativeMicCapture()
+                    }
+                    AppLogger.shared.write("SIRI REMOTE native mic setup finished enabled=\(enabled)")
+                case .failure(let error):
+                    self.siriRemoteNativeMicSetupFailed = true
+                    AppLogger.shared.write(
+                        "SIRI REMOTE native mic setup failed enabled=\(enabled) error=\(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+
+    func refreshSiriRemoteNativeMicAvailability() {
+        let availability = SiriRemoteNativeMicCapture.availability()
+        isSiriRemoteNativeMicConfigured = availability.traceConfigured
+        isSiriRemotePacketLoggerAvailable = availability.packetLoggerAvailable
+    }
+
+    func openSiriRemoteNativeMicGuide(using localization: LocalizationStore) {
+        guard let instructions = localization.localizedURL(
+            forResource: "SiriRemoteNativeMic",
+            withExtension: "md"
+        ) else { return }
+        NSWorkspace.shared.open(instructions)
+    }
+
+    func openPacketLoggerDownloadPage() {
+        guard let url = URL(string: "https://developer.apple.com/download/all/?q=Additional%20Tools%20for%20Xcode") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     func startIfNeeded() {
         guard !started else { return }
         started = true
+        systemRemoteRuntimeState.reset()
+        bluetoothWakeRecoveryPending = false
         configureSiriRemoteBackend()
         if RemoteBackendRuntimePolicy.shouldRunSiriRemote(activeKind: activeBackendKind) {
             MainActor.assumeIsolated {
@@ -171,6 +322,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         }
         startAudioSubsystem()
         applyHIDSettings()
+        preferredInputSourceMonitor.start()
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -191,6 +343,10 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         }
         guard started else { return }
         started = false
+        remoteWakeResumeWorkItem?.cancel()
+        remoteWakeResumeWorkItem = nil
+        systemRemoteRuntimeState.reset()
+        cancelHIDMappingRecovery(reason: "app_stop")
         completedUpdateHIDRecoveryWorkItem?.cancel()
         completedUpdateHIDRecoveryWorkItem = nil
         audioStartupGeneration &+= 1
@@ -200,6 +356,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         audioRecoveryGeneration &+= 1
         audioRecoveryWorkItem?.cancel()
         audioRecoveryWorkItem = nil
+        cancelScheduledOnDemandVirtualAudioRelease(trigger: "app_stop")
         stopObservingAudioHardware()
         cancelTestToneIfNeeded(
             statusMessage: LocalizedMessage("app.status.stopped"),
@@ -208,6 +365,8 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         stopLongRecording(reason: "app_stop")
         voiceInputDestinationCoordinator.shutdown()
         voiceFnTapSession.shutdown()
+        preferredInputSourceMonitor.stop()
+        releaseVoiceKeyIfNeeded()
         bluetoothBridges.values.forEach { $0.stop() }
         discoveryBluetoothBridge?.stop()
         bluetoothBridges.removeAll()
@@ -224,9 +383,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         if shouldStopAudioOnPreparationQueue {
             audioPreparationQueue.async { [weak self] in
                 self?.audioOutput.stop()
+                self?.karaokeAudioOutput.stop()
             }
         } else {
             audioOutput.stop()
+            karaokeAudioOutput.stop()
         }
         voiceFunctionMapper.restore()
         if let terminationObserver {
@@ -244,12 +405,13 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     func recoverHIDAfterCompletedUpdate(delay: TimeInterval = 2) {
-        guard started, settings.customMappingEnabled else { return }
+        guard started, systemRemoteRuntimeState.isActive, settings.customMappingEnabled else { return }
         completedUpdateHIDRecoveryWorkItem?.cancel()
         stopHIDMonitors()
         AppLogger.shared.write("HID UPDATE RECOVERY scheduled delay_ms=\(Int(delay * 1_000))")
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self, self.started, self.settings.customMappingEnabled else { return }
+            guard let self, self.started, self.systemRemoteRuntimeState.isActive,
+                  self.settings.customMappingEnabled else { return }
             self.completedUpdateHIDRecoveryWorkItem = nil
             self.applyHIDSettings()
             AppLogger.shared.write("HID UPDATE RECOVERY applied")
@@ -259,7 +421,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     func reconnect() {
-        guard started else { return }
+        guard started, systemRemoteRuntimeState.isActive else {
+            AppLogger.shared.write("BLE RECONNECT deferred reason=system_remote_suspended")
+            return
+        }
+        cancelHIDMappingRecovery(reason: "manual_reconnect")
         if activeBackendKind == .siriRemote {
             finishSiriRemoteVoice(reason: "manual_reconnect")
             MainActor.assumeIsolated {
@@ -282,8 +448,37 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         }
     }
 
+    private func recoverBluetoothAfterSystemWake() {
+        guard systemRemoteRuntimeState.isActive else {
+            AppLogger.shared.write("BLE WAKE recovery_deferred reason=system_remote_suspended")
+            return
+        }
+        let targets: [XiaomiBluetoothBridge]
+        if let selectedBluetoothBridge {
+            targets = [selectedBluetoothBridge]
+        } else {
+            targets = Array(bluetoothBridges.values)
+        }
+        AppLogger.shared.write(
+            "BLE WAKE recovery_begin target_bridges=\(targets.count) " +
+                "discovery=\(discoveryBluetoothBridge != nil) " +
+                "ready_bridges=\(readyBluetoothBridgeCount)"
+        )
+        if targets.isEmpty, discoveryBluetoothBridge == nil {
+            startBluetoothConnections()
+            AppLogger.shared.write("BLE WAKE recovery_started_missing_bridges")
+            return
+        }
+        targets.forEach { $0.recoverAfterSystemWake() }
+        discoveryBluetoothBridge?.recoverAfterSystemWake()
+        scheduleHIDMappingRecoveryIfNeeded()
+    }
+
     func refreshRemoteDiscovery() {
-        guard started else { return }
+        guard started, systemRemoteRuntimeState.isActive else {
+            AppLogger.shared.write("BLE DISCOVERY deferred reason=system_remote_suspended")
+            return
+        }
         if discoveryBluetoothBridge == nil {
             startBluetoothDiscoveryIfNeeded()
         } else {
@@ -325,6 +520,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                 "AUDIO REBIND begin reason=startup state={\(self.audioOutput.diagnosticState())}"
             )
             let configured = self.audioOutput.configure(deviceUID: selectedDeviceUID)
+            _ = self.configureKaraokeOutput()
             let audioStatus = self.audioOutput.status
             let isAudioOutputReady = self.audioOutput.isReadyForTestTone
             let testToneStatus = isAudioOutputReady
@@ -351,6 +547,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                             "state={\(outputState)}"
                     )
                     self.releaseVirtualAudioOutputIfUnused(reason: "startup_system_suspended")
+                } else if !self.virtualAudioKeepAliveEnabled {
+                    AppLogger.shared.write(
+                        "AUDIO ON_DEMAND startup_release state={\(outputState)}"
+                    )
+                    self.releaseVirtualAudioOutputIfUnused(reason: "startup_on_demand_idle")
                 }
                 self.startBluetoothConnections()
                 AppLogger.shared.write(
@@ -364,6 +565,70 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     private func publishAudioDevices(_ devices: [AudioDeviceInfo]) {
         audioDevices = devices
         doubaoAudioStatus = DoubaoAudioDevicePolicy.status(in: devices)
+        doubaoDriverState = DoubaoDriverManager.currentState()
+    }
+
+    func refreshDoubaoDriverState() {
+        doubaoDriverState = DoubaoDriverManager.currentState()
+    }
+
+    func installDoubaoDriver() {
+        guard !isDoubaoDriverOperationRunning else { return }
+        refreshDoubaoDriverState()
+        guard DoubaoDriverInstallPolicy.canInstall(
+            state: doubaoDriverState,
+            sourceAvailable: DoubaoDriverManager.sourceURL() != nil
+        ) else {
+            doubaoDriverOperationFailed = true
+            return
+        }
+        isDoubaoDriverOperationRunning = true
+        doubaoDriverOperationFailed = false
+        AppLogger.shared.write("AUDIO DRIVER install_requested")
+        DoubaoDriverManager.install { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isDoubaoDriverOperationRunning = false
+                switch result {
+                case .success:
+                    self.refreshDoubaoDriverState()
+                    self.refreshAudioDevices()
+                    AppLogger.shared.write("AUDIO DRIVER install_finished state=\(self.doubaoDriverState)")
+                case .failure(let error):
+                    self.doubaoDriverOperationFailed = true
+                    self.refreshDoubaoDriverState()
+                    AppLogger.shared.write("AUDIO DRIVER install_failed error=\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func uninstallDoubaoDriver() {
+        guard !isDoubaoDriverOperationRunning else { return }
+        refreshDoubaoDriverState()
+        guard DoubaoDriverInstallPolicy.canUninstall(state: doubaoDriverState) else {
+            doubaoDriverOperationFailed = true
+            return
+        }
+        isDoubaoDriverOperationRunning = true
+        doubaoDriverOperationFailed = false
+        AppLogger.shared.write("AUDIO DRIVER uninstall_requested")
+        DoubaoDriverManager.uninstall { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isDoubaoDriverOperationRunning = false
+                switch result {
+                case .success:
+                    self.refreshDoubaoDriverState()
+                    self.refreshAudioDevices()
+                    AppLogger.shared.write("AUDIO DRIVER uninstall_finished state=\(self.doubaoDriverState)")
+                case .failure(let error):
+                    self.doubaoDriverOperationFailed = true
+                    self.refreshDoubaoDriverState()
+                    AppLogger.shared.write("AUDIO DRIVER uninstall_failed error=\(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     private static func audioDevicesDiagnostic(_ devices: [AudioDeviceInfo]) -> String {
@@ -420,6 +685,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             logReason: "device_reconfigure"
         )
         let configured = audioOutput.configure(deviceUID: settings.selectedAudioDeviceUID)
+        _ = configureKaraokeOutput()
         audioStatus = audioOutput.status
         isAudioOutputReady = audioOutput.isReadyForTestTone
         testToneStatus = isAudioOutputReady
@@ -437,6 +703,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
 
     @discardableResult
     private func ensureVirtualAudioOutputReady(reason: String) -> Bool {
+        cancelScheduledOnDemandVirtualAudioRelease(trigger: "ensure_\(reason)")
         isAudioOutputReady = audioOutput.isReadyForTestTone
         guard !isAudioOutputReady else { return true }
         AppLogger.shared.write(
@@ -445,8 +712,41 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         return configureVirtualAudioOutput(reason: reason)
     }
 
+    @discardableResult
+    private func configureKaraokeOutput() -> Bool {
+        let uid = settings.karaokeOutputDeviceUID
+        guard !uid.isEmpty, uid != settings.selectedAudioDeviceUID else {
+            karaokeAudioOutput.stop()
+            return false
+        }
+        return karaokeAudioOutput.configure(deviceUID: uid)
+    }
+
+    @discardableResult
+    private func enqueueVoiceAudio(samples: [Int16], sampleRate: Double) -> Bool {
+        let primary = audioOutput.enqueue(samples: samples, sampleRate: sampleRate)
+        if !settings.karaokeOutputDeviceUID.isEmpty {
+            if !karaokeAudioOutput.isReadyForTestTone {
+                _ = configureKaraokeOutput()
+            }
+            _ = karaokeAudioOutput.enqueue(samples: samples, sampleRate: sampleRate)
+        }
+        return primary
+    }
+
+    @discardableResult
+    private func enqueueVoiceAudio(samples: [Float], sampleRate: Double) -> Bool {
+        let primary = audioOutput.enqueue(samples: samples, sampleRate: sampleRate)
+        if !settings.karaokeOutputDeviceUID.isEmpty {
+            if !karaokeAudioOutput.isReadyForTestTone { _ = configureKaraokeOutput() }
+            _ = karaokeAudioOutput.enqueue(samples: samples, sampleRate: sampleRate)
+        }
+        return primary
+    }
+
     private func startObservingAudioHardware() {
         guard observedAudioHardwareAddresses.isEmpty else { return }
+        rememberCurrentUserInputDeviceIfNeeded(reason: "audio_monitor_start")
         for selector in [
             kAudioHardwarePropertyDevices,
             kAudioHardwarePropertyDefaultInputDevice,
@@ -491,8 +791,23 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     private func scheduleAudioRecovery(reason: String, details: String = "") {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.started else { return }
+            if details == "properties=default_input" {
+                self.rememberCurrentUserInputDeviceIfNeeded(reason: "hardware_change")
+            }
             guard !self.settings.selectedAudioDeviceUID.isEmpty else {
                 AppLogger.shared.write("AUDIO RECOVERY ignored reason=\(reason) detail=\(details) no_selected_device")
+                return
+            }
+            let configurationHealthy = self.audioOutput.isConfigurationHealthyForDiagnostics
+            guard !VirtualAudioRecoveryPolicy.shouldIgnoreDefaultSystemOutputChange(
+                details: details,
+                configurationHealthy: configurationHealthy
+            ) else {
+                self.refreshAudioDevices()
+                AppLogger.shared.write(
+                    "AUDIO RECOVERY ignored reason=\(reason) detail=\(details) " +
+                        "explicit_output_healthy=true state={\(self.audioOutput.diagnosticState())}"
+                )
                 return
             }
             guard details != "properties=default_input" else {
@@ -646,14 +961,27 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     func applyHIDSettings(allowVoiceKeyModeFallback: Bool = true) {
+        guard systemRemoteRuntimeState.isActive else {
+            AppLogger.shared.write("HID APPLY deferred reason=system_remote_suspended")
+            return
+        }
         if !settings.customMappingEnabled {
+            cancelHIDMappingRecovery(reason: "mapping_disabled")
             stopLongRecording(reason: "mapping_disabled")
         }
         if !settings.experimentalContinuousRecordingEnabled {
             stopLongRecording(reason: "feature_disabled")
         }
 
-        let requestedFnTapMode = settings.voiceFnTapModeEnabled
+        var requestedVoiceKeyMode = settings.voiceKeyMode
+        if requestedVoiceKeyMode.requiresAccessibility && !KeyboardInjector.isAccessibilityTrusted {
+            requestedVoiceKeyMode = .function
+            if settings.voiceKeyMode != .function { settings.voiceKeyMode = .function }
+        }
+        if !requestedVoiceKeyMode.usesHardwareMapping, settings.voiceFnTapModeEnabled {
+            settings.voiceFnTapModeEnabled = false
+        }
+        let requestedFnTapMode = requestedVoiceKeyMode == .function && settings.voiceFnTapModeEnabled
         if !requestedFnTapMode, voiceFnTapSession.requiresCleanupBeforeMapping {
             voiceFnTapSession.setEnabled(false) { [weak self] in
                 self?.applyHIDSettings(
@@ -662,16 +990,36 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             }
             return
         }
-        requestNextHIDPermissionIfNeeded(voiceFnTapModeRequested: requestedFnTapMode)
+        requestNextHIDPermissionIfNeeded(
+            voiceFnTapModeRequested: requestedFnTapMode,
+            voiceKeyMode: requestedVoiceKeyMode
+        )
         var powerKeySuppressed: Bool
         let canFallbackVoiceKeyMode = Self.canFallbackVoiceKeyMode(
             isStreaming: isStreaming,
             allowVoiceKeyModeFallback: allowVoiceKeyModeFallback
         )
-        if requestedFnTapMode, KeyboardInjector.isAccessibilityTrusted {
+        if requestedVoiceKeyMode != .function {
+            voiceFnTapSession.setEnabled(false)
+            powerKeySuppressed = applyVoiceFunctionMapping(neutralizeVoiceKey: true)
+            if !voiceFunctionMapper.isVoiceKeyNeutralized, canFallbackVoiceKeyMode {
+                settings.voiceKeyMode = .function
+                powerKeySuppressed = applyVoiceFunctionMapping(neutralizeVoiceKey: false)
+            }
+        } else if requestedFnTapMode, KeyboardInjector.isAccessibilityTrusted {
             powerKeySuppressed = applyVoiceFunctionMapping(neutralizeVoiceKey: true)
             if voiceFunctionMapper.isVoiceKeyNeutralized {
                 voiceFnTapSession.setEnabled(true)
+            } else if HIDMappingRecoveryPolicy.shouldPreserveFnTapPreferenceAfterMappingFailure(
+                hasMatchingServices: voiceFunctionMapper.hasMatchingServices
+            ) {
+                voiceFnTapSession.setEnabled(false)
+                AppLogger.shared.write(
+                    "VOICE FN TAP mode_pending_mapping reason=no_matching_service"
+                )
+                scheduleHIDMappingRecoveryIfNeeded()
+                powerKeySuppressed = !settings.customMappingEnabled ||
+                    voiceFunctionMapper.isPowerKeySuppressed
             } else if canFallbackVoiceKeyMode {
                 settings.voiceFnTapModeEnabled = false
                 voiceFnTapSession.setEnabled(false)
@@ -700,19 +1048,91 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             }
         }
         startHIDMonitors(powerKeySuppressed: powerKeySuppressed)
+        completeHIDMappingRecoveryIfNeeded()
+    }
+
+    private func scheduleHIDMappingRecoveryIfNeeded() {
+        guard systemRemoteRuntimeState.isActive else { return }
+        guard settings.customMappingEnabled else { return }
+        guard hidMappingRecoveryWorkItem == nil else { return }
+        guard let delay = HIDMappingRecoveryPolicy.retryDelay(
+            forAttempt: hidMappingRecoveryAttempt,
+            started: started,
+            readyBridgeCount: readyBluetoothBridgeCount,
+            hasMatchingServices: voiceFunctionMapper.hasMatchingServices
+        ) else {
+            if hidMappingRecoveryAttempt == HIDMappingRecoveryPolicy.retryDelays.count {
+                AppLogger.shared.write(
+                    "HID MAPPING RECOVERY exhausted attempts=\(hidMappingRecoveryAttempt)"
+                )
+            }
+            return
+        }
+
+        hidMappingRecoveryAttempt += 1
+        hidMappingRecoveryGeneration &+= 1
+        let generation = hidMappingRecoveryGeneration
+        let attempt = hidMappingRecoveryAttempt
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.hidMappingRecoveryGeneration == generation else { return }
+            self.hidMappingRecoveryWorkItem = nil
+            guard self.started,
+                  self.readyBluetoothBridgeCount > 0,
+                  !self.voiceFunctionMapper.hasMatchingServices
+            else {
+                self.cancelHIDMappingRecovery(reason: "conditions_changed")
+                return
+            }
+            AppLogger.shared.write("HID MAPPING RECOVERY applying attempt=\(attempt)")
+            self.applyHIDSettings()
+            if !self.voiceFunctionMapper.hasMatchingServices {
+                self.scheduleHIDMappingRecoveryIfNeeded()
+            }
+        }
+        hidMappingRecoveryWorkItem = workItem
+        AppLogger.shared.write(
+            "HID MAPPING RECOVERY scheduled attempt=\(attempt) delay_ms=\(Int(delay * 1_000))"
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func completeHIDMappingRecoveryIfNeeded() {
+        guard voiceFunctionMapper.hasMatchingServices,
+              hidMappingRecoveryWorkItem != nil || hidMappingRecoveryAttempt > 0 else { return }
+        let attempts = hidMappingRecoveryAttempt
+        hidMappingRecoveryGeneration &+= 1
+        hidMappingRecoveryWorkItem?.cancel()
+        hidMappingRecoveryWorkItem = nil
+        hidMappingRecoveryAttempt = 0
+        AppLogger.shared.write("HID MAPPING RECOVERY completed attempts=\(attempts)")
+    }
+
+    private func cancelHIDMappingRecovery(reason: String) {
+        guard hidMappingRecoveryWorkItem != nil || hidMappingRecoveryAttempt > 0 else { return }
+        let attempts = hidMappingRecoveryAttempt
+        hidMappingRecoveryGeneration &+= 1
+        hidMappingRecoveryWorkItem?.cancel()
+        hidMappingRecoveryWorkItem = nil
+        hidMappingRecoveryAttempt = 0
+        AppLogger.shared.write(
+            "HID MAPPING RECOVERY cancelled reason=\(reason) attempts=\(attempts)"
+        )
     }
 
     private func startHIDMonitors(powerKeySuppressed: Bool) {
+        guard systemRemoteRuntimeState.isActive else { return }
         stopHIDMonitors()
+        let backOnlyMode = !settings.customMappingEnabled &&
+            settings.remoteDeviceProfiles.contains { $0.hidFingerprint != nil }
         hidPowerKeySuppressed = powerKeySuppressed
         hidAllowedLocationIDs = settings.customMappingEnabled
             ? voiceFunctionMapper.powerSuppressedLocationIDs
             : nil
-        guard settings.customMappingEnabled else {
+        guard settings.customMappingEnabled || backOnlyMode else {
             hidStatus = LocalizedMessage("button_mapping.status.system_managed")
             return
         }
-        _ = hidEventSuppressor.start()
+        if settings.customMappingEnabled { _ = hidEventSuppressor.start() }
         for profile in settings.remoteDeviceProfiles {
             guard let fingerprint = profile.hidFingerprint else { continue }
             let monitor = makeHIDMonitor(
@@ -722,10 +1142,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             hidMonitors[fingerprint] = monitor
             monitor.start(
                 powerKeySuppressed: powerKeySuppressed,
-                allowedLocationIDs: hidAllowedLocationIDs
+                allowedLocationIDs: hidAllowedLocationIDs,
+                allowBackOnly: backOnlyMode
             )
         }
-        startHIDDiscoveryIfNeeded()
+        startHIDDiscoveryIfNeeded(allowBackOnly: backOnlyMode)
     }
 
     private func stopHIDMonitors() {
@@ -737,8 +1158,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         activeRemoteButtons = []
     }
 
-    private func startHIDDiscoveryIfNeeded() {
-        guard settings.customMappingEnabled, discoveryHIDMonitor == nil else { return }
+    private func startHIDDiscoveryIfNeeded(allowBackOnly: Bool = false) {
+        guard systemRemoteRuntimeState.isActive,
+              (settings.customMappingEnabled || allowBackOnly),
+              discoveryHIDMonitor == nil
+        else { return }
         let monitor = makeHIDMonitor(
             profileID: nil,
             targetFingerprint: nil,
@@ -750,7 +1174,8 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         discoveryHIDMonitor = monitor
         monitor.start(
             powerKeySuppressed: hidPowerKeySuppressed,
-            allowedLocationIDs: hidAllowedLocationIDs
+            allowedLocationIDs: hidAllowedLocationIDs,
+            allowBackOnly: allowBackOnly
         )
     }
 
@@ -770,6 +1195,9 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                 self?.performExternalConfiguredAction(configured) ?? false
             }
         )
+        monitor.mouseModeEdgeHandler = { [weak self] button, edge in
+            self?.mouseModeController.handle(button: button, edge: edge) ?? false
+        }
         monitor.onStatus = { [weak self, weak monitor] value in
             guard let self, let monitor else { return }
             if monitor.profileID == self.settings.selectedRemoteProfileID || monitor.profileID == nil {
@@ -833,6 +1261,15 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         }
     }
 
+    func setVoiceKeyMode(_ mode: VoiceKeyMode) {
+        guard mode != settings.voiceKeyMode else { return }
+        guard !isStreaming else { return }
+        releaseVoiceKeyIfNeeded()
+        settings.voiceKeyMode = mode
+        if mode != .function { settings.voiceFnTapModeEnabled = false }
+        applyHIDSettings()
+    }
+
     private func enableVoiceFnTapMode() {
         guard KeyboardInjector.isAccessibilityTrusted else {
             settings.voiceFnTapModeEnabled = false
@@ -862,11 +1299,13 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     private func requestNextHIDPermissionIfNeeded(
-        voiceFnTapModeRequested: Bool? = nil
+        voiceFnTapModeRequested: Bool? = nil,
+        voiceKeyMode: VoiceKeyMode? = nil
     ) {
         let request = HIDPermissionGate.nextPermissionRequest(
             mappingEnabled: settings.customMappingEnabled,
             voiceFnTapModeEnabled: voiceFnTapModeRequested ?? settings.voiceFnTapModeEnabled,
+            voiceKeyMode: voiceKeyMode ?? settings.voiceKeyMode,
             inputMonitoringGranted: HIDRemoteMonitor.isInputMonitoringGranted,
             accessibilityGranted: KeyboardInjector.isAccessibilityTrusted
         )
@@ -878,6 +1317,34 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         case .accessibility:
             _ = KeyboardInjector.requestAccessibilityAccess()
         }
+    }
+
+    private func updateVoiceKeyState(streaming: Bool) {
+        let mode = settings.voiceKeyMode
+        // Fn remains the existing hardware/software path. Only Command modes
+        // need an explicit synthetic key pair; injecting Fn here would
+        // duplicate the mapped remote event.
+        guard mode != .function else { return }
+        if streaming {
+            guard !voiceKeyIsHeld else { return }
+            guard KeyboardInjector.setVoiceKeyPressed(mode: mode, isPressed: true) else {
+                AppLogger.shared.write("VOICE KEY press_failed mode=\(mode.rawValue)")
+                return
+            }
+            voiceKeyIsHeld = true
+            heldVoiceKeyMode = mode
+            if mode != .function { preferredInputSourceMonitor.beginVoiceSession() }
+        } else {
+            releaseVoiceKeyIfNeeded()
+        }
+    }
+
+    private func releaseVoiceKeyIfNeeded() {
+        guard voiceKeyIsHeld, let mode = heldVoiceKeyMode else { return }
+        _ = KeyboardInjector.setVoiceKeyPressed(mode: mode, isPressed: false)
+        voiceKeyIsHeld = false
+        heldVoiceKeyMode = nil
+        if mode != .function { preferredInputSourceMonitor.endVoiceSession() }
     }
 
     func requestInputMonitoringPermission() {
@@ -937,6 +1404,28 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             siriRemoteBackend.onConnectionStateChange = { [weak self] connected in
                 DispatchQueue.main.async {
                     self?.handleSiriRemoteConnectionChange(connected)
+                }
+            }
+            siriRemoteBackend.onNativeMicCaptureStateChange = { [weak self] running in
+                DispatchQueue.main.async {
+                    self?.isSiriRemoteNativeMicCaptureRunning = running
+                }
+            }
+            siriRemoteBackend.onUpstreamAudioStatus = { [weak self] status in
+                DispatchQueue.main.async {
+                    self?.siriRemoteUpstreamAudioStatus = status
+                    self?.isSiriRemoteUpstreamAudioReady =
+                        status == "ipc_ready" || status == "ready" || status == "capturing"
+                }
+            }
+            siriRemoteBackend.onBuiltinMicFallbackSamples = { [weak self] samples, sampleRate in
+                DispatchQueue.main.async {
+                    self?.receiveSiriRemoteBuiltinMicFallback(samples, sampleRate: sampleRate)
+                }
+            }
+            siriRemoteBackend.onBuiltinMicFallbackStateChange = { [weak self] running in
+                DispatchQueue.main.async {
+                    self?.isSiriRemoteBuiltinMicFallbackRunning = running
                 }
             }
             siriRemoteBackend.onVoiceStreamEnded = { [weak self] in
@@ -1010,6 +1499,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
 
     private func startSiriRemoteVoice() {
         guard activeBackendKind == .siriRemote, !siriRemoteVoiceActive else { return }
+        cancelScheduledOnDemandVirtualAudioRelease(trigger: "siri_voice_start")
         guard isAudioOutputReady || configureVirtualAudioOutput(reason: "siri_voice_start") else {
             MainActor.assumeIsolated {
                 siriRemoteBackend.stopMicrophone()
@@ -1017,17 +1507,34 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             AppLogger.shared.write("SIRI REMOTE voice rejected reason=audio_unavailable")
             return
         }
+        // Drop any queued built-in-mic fallback frames so the remote voice
+        // starts immediately instead of playing behind stale fallback audio.
+        audioOutput.endSession()
+        karaokeAudioOutput.endSession()
         siriRemoteVoiceActive = true
+        siriRemoteVoiceStartedAt = Date()
+        siriRemoteLastAudioAt = nil
+        siriRemoteUsingBuiltinMicFallbackForVoice = false
         currentVoiceSampleCount = 0
         hasReceivedCurrentVoiceSamples = false
         voiceFnTapSession.resume()
         _ = voiceFnTapSession.startVoice()
         beginVoiceSessionIfNeeded()
+        updateVoiceKeyState(streaming: true)
         AppLogger.shared.write("SIRI REMOTE voice started")
     }
 
     private func receiveSiriRemoteAudio(_ samples: [Float], sampleRate: Double) {
         guard siriRemoteVoiceActive, !samples.isEmpty else { return }
+        siriRemoteLastAudioAt = Date()
+        if siriRemoteUsingBuiltinMicFallbackForVoice {
+            // A delayed native/direct frame is authoritative. Drop any fallback
+            // buffers queued during the grace window so speech starts at once.
+            audioOutput.endSession()
+            karaokeAudioOutput.endSession()
+            siriRemoteUsingBuiltinMicFallbackForVoice = false
+            AppLogger.shared.write("SIRI REMOTE voice fallback_replaced source=remote")
+        }
         let int16Samples = samples.map { sample -> Int16 in
             let scaled = max(-1, min(1, sample)) * Float(Int16.max)
             return Int16(scaled.rounded())
@@ -1037,19 +1544,52 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             sampleRate: sampleRate
         )
         let enqueued = handledByFnTapMode
-            || audioOutput.enqueue(samples: samples, sampleRate: sampleRate)
+            || enqueueVoiceAudio(samples: samples, sampleRate: sampleRate)
         if enqueued {
             currentVoiceSampleCount &+= UInt64(samples.count)
             publishCurrentVoiceSampleReceiptIfNeeded(sampleCount: samples.count)
         }
     }
 
+    private func receiveSiriRemoteBuiltinMicFallback(_ samples: [Float], sampleRate: Double) {
+        guard activeBackendKind == .siriRemote,
+              !samples.isEmpty,
+              isAudioOutputReady
+        else { return }
+        if siriRemoteVoiceActive {
+            let now = Date()
+            // Give the native HCI/Direct HID paths a short head start. If
+            // neither produces audio, keep the voice session usable with the
+            // physical Mac microphone until the remote stream recovers.
+            guard let voiceStartedAt = siriRemoteVoiceStartedAt,
+                  SiriRemoteVoiceFallbackPolicy.shouldUseBuiltin(
+                    now: now,
+                    voiceStartedAt: voiceStartedAt,
+                    lastRemoteAudioAt: siriRemoteLastAudioAt
+                  )
+            else { return }
+            if !siriRemoteUsingBuiltinMicFallbackForVoice {
+                siriRemoteUsingBuiltinMicFallbackForVoice = true
+                AppLogger.shared.write("SIRI REMOTE voice fallback_started source=builtin")
+            }
+        }
+        _ = enqueueVoiceAudio(samples: samples, sampleRate: sampleRate)
+    }
+
     private func finishSiriRemoteVoice(reason: String) {
         guard siriRemoteVoiceActive else { return }
         siriRemoteVoiceActive = false
+        siriRemoteVoiceStartedAt = nil
+        siriRemoteLastAudioAt = nil
+        siriRemoteUsingBuiltinMicFallbackForVoice = false
+        updateVoiceKeyState(streaming: false)
         _ = voiceFnTapSession.stopVoice()
         endVoiceSessionIfNeeded(flushAudio: false)
-        releaseVirtualAudioOutputIfUnused(reason: "siri_voice_\(reason)")
+        if !shouldKeepVirtualAudioActive {
+            scheduleOnDemandVirtualAudioRelease(reason: "siri_voice_\(reason)")
+        } else {
+            releaseVirtualAudioOutputIfUnused(reason: "siri_voice_\(reason)")
+        }
         AppLogger.shared.write(
             "SIRI REMOTE voice stopped reason=\(reason) samples=\(currentVoiceSampleCount)"
         )
@@ -1059,8 +1599,13 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         isSiriRemoteConnected = connected
         if connected, activeBackendKind == .siriRemote {
             voiceFnTapSession.resume()
-            if !isAudioOutputReady {
-                _ = configureVirtualAudioOutput(reason: "siri_remote_ready")
+            if shouldKeepVirtualAudioActive {
+                cancelScheduledOnDemandVirtualAudioRelease(trigger: "siri_remote_ready")
+                _ = ensureVirtualAudioOutputReady(reason: "siri_remote_ready")
+            } else if !isAudioOutputReady {
+                AppLogger.shared.write(
+                    "AUDIO REBIND deferred reason=siri_remote_ready on_demand_idle=true"
+                )
             }
             return
         }
@@ -1076,6 +1621,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     private func startBluetoothConnections() {
+        guard systemRemoteRuntimeState.isActive else { return }
         let identifiers = Set(settings.remoteDeviceProfiles.compactMap(\.bluetoothIdentifier))
         for identifier in identifiers where bluetoothBridges[identifier] == nil {
             let bridge = XiaomiBluetoothBridge(
@@ -1090,7 +1636,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     private func startBluetoothDiscoveryIfNeeded() {
-        guard started, discoveryBluetoothBridge == nil else { return }
+        guard started, systemRemoteRuntimeState.isActive, discoveryBluetoothBridge == nil else { return }
         let bridge = XiaomiBluetoothBridge(
             settings: settings,
             delegate: self,
@@ -1175,12 +1721,17 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             return false
         }
         bluetoothBridgeStates[ObjectIdentifier(bridge)] = state
+        guard systemRemoteRuntimeState.isActive else {
+            refreshBluetoothPresentation()
+            return
+        }
         if case .ready = state {
             _ = registerBluetoothBridgeIfNeeded(bridge)
             voiceFnTapSession.resume()
             if !hadReadyBridge {
                 applyHIDSettings()
             }
+            scheduleHIDMappingRecoveryIfNeeded()
         } else {
             let identifier = bluetoothIdentifier(for: bridge)
             if let identifier,
@@ -1193,6 +1744,9 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                 bluetoothVoiceActive = false
                 activeBluetoothVoiceDeviceIdentifier = nil
                 endVoiceSessionIfNeeded(flushAudio: false)
+            }
+            if readyBluetoothBridgeCount == 0 {
+                cancelHIDMappingRecovery(reason: "bluetooth_not_ready")
             }
             if longRecordingRequested {
                 finishLongRecording(reason: "bluetooth_not_ready")
@@ -1219,6 +1773,11 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     func bluetoothBridgeDidStartVoice(_ bridge: XiaomiBluetoothBridge) {
+        guard systemRemoteRuntimeState.isActive else {
+            _ = bridge.requestMicrophoneClose()
+            AppLogger.shared.write("ATVV STREAM rejected reason=system_remote_suspended")
+            return
+        }
         guard activeBackendKind == .xiaomi else {
             _ = bridge.requestMicrophoneClose()
             AppLogger.shared.write("ATVV STREAM rejected reason=inactive_backend")
@@ -1266,6 +1825,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         }
         _ = voiceFnTapSession.startVoice()
         beginVoiceSessionIfNeeded()
+        updateVoiceKeyState(streaming: true)
     }
 
     func bluetoothBridgeDidStopVoice(_ bridge: XiaomiBluetoothBridge) {
@@ -1281,6 +1841,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             AppLogger.shared.write("LONG RECORDING close_confirmed")
         }
         let handledByFnTapMode = voiceFnTapSession.stopVoice()
+        updateVoiceKeyState(streaming: false)
         let shouldFlushAudio = BluetoothVoiceStopPolicy.shouldFlushAudio(
             handledByFnTapMode: handledByFnTapMode
         )
@@ -1303,15 +1864,24 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         activeBluetoothVoiceTraceID = nil
         bluetoothVoiceTraceStartedAt = nil
         endVoiceSessionIfNeeded(flushAudio: shouldFlushAudio)
+        if systemAudioSuspensionState.isSuspended {
+            releaseVirtualAudioOutputIfUnused(reason: "system_suspended_after_bluetooth_voice")
+        } else if !shouldKeepVirtualAudioActive {
+            scheduleOnDemandVirtualAudioRelease(reason: "bluetooth_voice_stopped")
+        }
     }
 
     func bluetoothBridge(_ bridge: XiaomiBluetoothBridge, didDecode samples: [Int16]) {
-        guard activeBackendKind == .xiaomi,
+        guard systemRemoteRuntimeState.isActive,
+              activeBackendKind == .xiaomi,
               let identifier = bridge.deviceIdentifier,
               identifier == activeBluetoothVoiceDeviceIdentifier
         else { return }
         let handledByFnTapMode = voiceFnTapSession.receive(samples)
-        let enqueued = handledByFnTapMode || audioOutput.enqueue(samples: samples)
+        let enqueued = handledByFnTapMode || enqueueVoiceAudio(
+            samples: samples,
+            sampleRate: RemoteAudioFormat.xiaomiSampleRate
+        )
         xiaomiRemoteBackend.forwardAudio(samples: samples)
         bluetoothVoiceDecodedBatchCount += 1
         bluetoothVoiceDecodedSampleCount += samples.count
@@ -1567,6 +2137,9 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
 
     @discardableResult
     private func performInternalAction(_ action: ButtonAction) -> Bool {
+        if action == .toggleMouseMode {
+            return mouseModeController.toggle()
+        }
         guard action == .toggleLongRecording else { return false }
         guard action.isEnabled(
             experimentalContinuousRecordingEnabled: settings.experimentalContinuousRecordingEnabled
@@ -1684,12 +2257,53 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             siriRemoteVoiceActive: siriRemoteVoiceActive,
             bluetoothVoiceActive: bluetoothVoiceActive,
             testToneActive: isPlayingTestTone,
-            systemSuspended: systemAudioSuspensionState.isSuspended
+            systemSuspended: systemAudioSuspensionState.isSuspended,
+            keepAliveWhileConnected: virtualAudioKeepAliveEnabled
         )
     }
 
     private var hasActiveVirtualAudioSource: Bool {
-        bluetoothVoiceActive || isPlayingTestTone || siriRemoteVoiceActive
+        bluetoothVoiceActive || isPlayingTestTone || siriRemoteVoiceActive ||
+            isSiriRemoteBuiltinMicFallbackRunning
+    }
+
+    private func scheduleOnDemandVirtualAudioRelease(reason: String) {
+        guard !virtualAudioKeepAliveEnabled else { return }
+        cancelScheduledOnDemandVirtualAudioRelease(trigger: "reschedule_\(reason)")
+        onDemandVirtualAudioReleaseGeneration &+= 1
+        let generation = onDemandVirtualAudioReleaseGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.started,
+                  self.onDemandVirtualAudioReleaseGeneration == generation
+            else { return }
+            self.onDemandVirtualAudioReleaseWorkItem = nil
+            AppLogger.shared.write(
+                "AUDIO ON_DEMAND release_due reason=\(reason) generation=\(generation) " +
+                    "state={\(self.audioOutput.diagnosticState())}"
+            )
+            self.releaseVirtualAudioOutputIfUnused(reason: reason)
+        }
+        onDemandVirtualAudioReleaseWorkItem = work
+        AppLogger.shared.write(
+            "AUDIO ON_DEMAND release_scheduled reason=\(reason) generation=\(generation) " +
+                "delay_s=\(Self.onDemandVirtualAudioReleaseDelay)"
+        )
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.onDemandVirtualAudioReleaseDelay,
+            execute: work
+        )
+    }
+
+    private func cancelScheduledOnDemandVirtualAudioRelease(trigger: String) {
+        guard onDemandVirtualAudioReleaseWorkItem != nil else { return }
+        onDemandVirtualAudioReleaseGeneration &+= 1
+        onDemandVirtualAudioReleaseWorkItem?.cancel()
+        onDemandVirtualAudioReleaseWorkItem = nil
+        AppLogger.shared.write(
+            "AUDIO ON_DEMAND release_cancelled trigger=\(trigger) " +
+                "generation=\(onDemandVirtualAudioReleaseGeneration)"
+        )
     }
 
     private func resumeVirtualAudioOutputIfNeeded(reason: String) {
@@ -1722,6 +2336,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     func handleSystemAudioLifecycle(_ event: SystemAudioLifecycleEvent) {
+        let remoteWakeManaged = handleSystemRemoteRuntimeLifecycle(event)
         let changed = systemAudioSuspensionState.apply(event)
         AppLogger.shared.write(
             "SYSTEM AUDIO event=\(event.rawValue) changed=\(changed) " +
@@ -1730,6 +2345,10 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                 "ready_bridges=\(readyBluetoothBridgeCount) " +
                 "bluetooth_voice=\(bluetoothVoiceActive) " +
                 "test_tone=\(isPlayingTestTone) audio_ready=\(isAudioOutputReady)"
+        )
+        bluetoothWakeRecoveryPending = BluetoothWakeRecoveryPolicy.pendingRecovery(
+            after: event,
+            current: bluetoothWakeRecoveryPending
         )
         guard started, changed else { return }
         guard !audioStartupPending else {
@@ -1761,6 +2380,125 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
             return
         }
         resumeVirtualAudioOutputIfNeeded(reason: "system_\(event.rawValue)")
+        if !remoteWakeManaged,
+           BluetoothWakeRecoveryPolicy.shouldForceReconnect(
+               pendingRecovery: bluetoothWakeRecoveryPending,
+               started: started,
+               readyBridgeCount: readyBluetoothBridgeCount
+           ) {
+            bluetoothWakeRecoveryPending = false
+            recoverBluetoothAfterSystemWake()
+        } else if bluetoothWakeRecoveryPending, readyBluetoothBridgeCount > 0 {
+            bluetoothWakeRecoveryPending = false
+            AppLogger.shared.write(
+                "BLE WAKE recovery_skipped reason=bridges_already_ready " +
+                    "ready_bridges=\(readyBluetoothBridgeCount)"
+            )
+        }
+    }
+
+    @discardableResult
+    private func handleSystemRemoteRuntimeLifecycle(_ event: SystemAudioLifecycleEvent) -> Bool {
+        let wasManagedSystemWake = event == .systemDidWake &&
+            systemRemoteRuntimeState.phase == .sleeping
+        let remoteEvent: SystemRemoteRuntimeEvent
+        switch event {
+        case .systemWillSleep:
+            remoteEvent = .systemWillSleep
+        case .systemDidWake:
+            remoteEvent = .systemDidWake
+        case .sessionDidBecomeActive:
+            remoteEvent = .sessionDidBecomeActive
+        case .screenDidSleep, .screenDidWake, .sessionDidResignActive:
+            remoteEvent = .unrelated
+        }
+        let action = systemRemoteRuntimeState.handle(remoteEvent)
+        AppLogger.shared.write(
+            "SYSTEM REMOTE event=\(event.rawValue) action=\(String(describing: action)) " +
+                "phase=\(systemRemoteRuntimeState.phase.rawValue) " +
+                "generation=\(systemRemoteRuntimeState.generation)"
+        )
+        switch action {
+        case .none:
+            break
+        case .suspend:
+            suspendRemoteRuntime(reason: event.rawValue)
+        case .scheduleResume(let generation):
+            scheduleRemoteRuntimeResume(generation: generation)
+        case .cancelPendingResume:
+            remoteWakeResumeWorkItem?.cancel()
+            remoteWakeResumeWorkItem = nil
+        case .resume:
+            remoteWakeResumeWorkItem?.cancel()
+            remoteWakeResumeWorkItem = nil
+            resumeRemoteRuntime(reason: event.rawValue)
+        }
+
+        if systemRemoteRuntimeState.phase == .wakePending,
+           (event == .systemDidWake || event == .screenDidWake),
+           isUserVisibleWake(),
+           systemRemoteRuntimeState.confirmUserVisibleWake() == .resume {
+            remoteWakeResumeWorkItem?.cancel()
+            remoteWakeResumeWorkItem = nil
+            resumeRemoteRuntime(reason: "user_visible_\(event.rawValue)")
+        }
+        return wasManagedSystemWake
+    }
+
+    private func suspendRemoteRuntime(reason: String) {
+        remoteWakeResumeWorkItem?.cancel()
+        remoteWakeResumeWorkItem = nil
+        cancelHIDMappingRecovery(reason: "system_sleep")
+        completedUpdateHIDRecoveryWorkItem?.cancel()
+        completedUpdateHIDRecoveryWorkItem = nil
+        stopLongRecording(reason: "system_sleep")
+        preferredInputSourceMonitor.stop()
+        if siriRemoteVoiceActive {
+            finishSiriRemoteVoice(reason: "system_sleep")
+        }
+        let bluetoothVoiceWasActive = bluetoothVoiceActive
+        releaseVoiceKeyIfNeeded()
+        bluetoothVoiceActive = false
+        activeBluetoothVoiceDeviceIdentifier = nil
+        loggedBluetoothVoiceAudioDeviceIdentifier = nil
+        voiceFnTapSession.shutdown()
+        if bluetoothVoiceWasActive {
+            endVoiceSessionIfNeeded(flushAudio: false)
+            AppLogger.shared.write("ATVV STREAM interrupted reason=system_sleep")
+        }
+        stopHIDMonitors()
+        bluetoothBridges.values.forEach { $0.suspendForSystemSleep() }
+        discoveryBluetoothBridge?.suspendForSystemSleep()
+        AppLogger.shared.write("SYSTEM REMOTE suspended reason=\(reason)")
+    }
+
+    private func scheduleRemoteRuntimeResume(generation: UInt64) {
+        remoteWakeResumeWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.started else { return }
+            self.remoteWakeResumeWorkItem = nil
+            guard self.systemRemoteRuntimeState.wakeGraceElapsed(generation: generation) == .resume else {
+                AppLogger.shared.write("SYSTEM REMOTE resume_skipped reason=stale_wake_generation")
+                return
+            }
+            self.resumeRemoteRuntime(reason: "wake_grace_elapsed")
+        }
+        remoteWakeResumeWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.remoteWakeResumeGrace,
+            execute: workItem
+        )
+        AppLogger.shared.write("SYSTEM REMOTE resume_scheduled delay_s=\(Self.remoteWakeResumeGrace)")
+    }
+
+    private func resumeRemoteRuntime(reason: String) {
+        guard started, systemRemoteRuntimeState.isActive else { return }
+        applyHIDSettings()
+        bluetoothBridges.values.forEach { $0.start() }
+        discoveryBluetoothBridge?.start()
+        startBluetoothConnections()
+        voiceFnTapSession.resume()
+        AppLogger.shared.write("SYSTEM REMOTE resumed reason=\(reason)")
     }
 
     private var selectedAudioDeviceIsAvailable: Bool {
@@ -1769,6 +2507,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
     }
 
     private func releaseVirtualAudioOutputIfUnused(reason: String) {
+        cancelScheduledOnDemandVirtualAudioRelease(trigger: "release_\(reason)")
         guard !shouldKeepVirtualAudioActive else {
             AppLogger.shared.write(
                 "AUDIO RELEASE skipped reason=\(reason) still_required=true " +
@@ -1805,6 +2544,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                 return
             }
             self.audioOutput.stop()
+            self.karaokeAudioOutput.stop()
             self.isAudioOutputReady = false
             self.testToneStatus = LocalizedMessage("audio.output.none_or_unavailable")
             AppLogger.shared.write(
@@ -1824,6 +2564,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         virtualAudioReleaseGeneration &+= 1
         self.pendingVirtualAudioRelease = nil
         audioOutput.cancelPendingDrain()
+        karaokeAudioOutput.cancelPendingDrain()
         AppLogger.shared.write(
             "AUDIO RELEASE cancelled reason=\(pendingVirtualAudioRelease.reason) " +
                 "generation=\(pendingVirtualAudioRelease.generation) " +
@@ -1841,7 +2582,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         guard !selectedUID.isEmpty,
               CoreAudioDeviceCatalog.defaultInputDevice()?.uid == selectedUID
         else { return }
-        guard let fallback = CoreAudioDeviceCatalog.preferredFallbackInput(excludingUID: selectedUID) else {
+        guard let fallback = preferredFallbackInput(excludingUID: selectedUID) else {
             AppLogger.shared.write("AUDIO DEFAULT_INPUT fallback_failed reason=\(reason) no_candidate")
             return
         }
@@ -1860,6 +2601,25 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         AppLogger.shared.write(
             "AUDIO DEFAULT_INPUT fallback_applied reason=\(reason) " +
                 "target={\(CoreAudioDeviceCatalog.deviceDiagnostic(fallback))}"
+        )
+    }
+
+    private func preferredFallbackInput(excludingUID: String) -> AudioDeviceInfo? {
+        CoreAudioDeviceCatalog.preferredFallbackInput(
+            excludingUID: excludingUID,
+            preferredUID: settings.lastUserSelectedInputDeviceUID
+        )
+    }
+
+    private func rememberCurrentUserInputDeviceIfNeeded(reason: String) {
+        guard managedDefaultInputTransition == nil,
+              let current = CoreAudioDeviceCatalog.defaultInputDevice(),
+              current.uid != settings.selectedAudioDeviceUID,
+              current.uid != settings.lastUserSelectedInputDeviceUID
+        else { return }
+        settings.lastUserSelectedInputDeviceUID = current.uid
+        AppLogger.shared.write(
+            "AUDIO DEFAULT_INPUT remembered reason=\(reason) target={\(CoreAudioDeviceCatalog.deviceDiagnostic(current))}"
         )
     }
 
@@ -1924,6 +2684,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
                 endedAt.timeIntervalSince(voiceSessionStartedAt),
                 startedAt: voiceSessionStartedAt,
                 source: voiceSessionUsageSource ?? .unknown,
+                applicationName: NSWorkspace.shared.frontmostApplication?.localizedName,
                 at: endedAt
             )
             self.voiceSessionStartedAt = nil
@@ -1932,6 +2693,7 @@ final class BridgeAppModel: ObservableObject, XiaomiBluetoothBridgeDelegate {
         isStreaming = false
         if flushAudio {
             audioOutput.endSession()
+            karaokeAudioOutput.endSession()
         }
     }
 

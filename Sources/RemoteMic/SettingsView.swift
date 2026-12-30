@@ -135,6 +135,7 @@ enum MappingPermissionPolicy {
 struct SettingsView: View {
     @ObservedObject var model: BridgeAppModel
     @ObservedObject var settings: AppSettings
+    @ObservedObject private var loginItemService: LoginItemService
     @ObservedObject private var updateInformation: UpdateInformationStore
     @EnvironmentObject private var localization: LocalizationStore
 
@@ -170,6 +171,7 @@ struct SettingsView: View {
     ) {
         self.model = model
         settings = model.settings
+        loginItemService = model.loginItemService
         self.updateInformation = updateInformation
         _selectedSection = State(initialValue: initialSection)
         self.checkForUpdates = checkForUpdates
@@ -190,9 +192,17 @@ struct SettingsView: View {
         .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
         .environment(\.locale, localization.locale)
         .frame(minWidth: 980, minHeight: 732)
-        .onAppear(perform: refreshPermissionStates)
+        .onAppear {
+            refreshPermissionStates()
+            model.refreshDoubaoDriverState()
+            model.refreshSiriRemoteNativeMicAvailability()
+            loginItemService.refresh()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissionStates()
+            model.refreshDoubaoDriverState()
+            model.refreshSiriRemoteNativeMicAvailability()
+            loginItemService.refresh()
             resumeCustomMappingIfPermissionsGranted()
         }
         .sheet(isPresented: $isReleaseHistoryPresented) {
@@ -378,7 +388,12 @@ struct SettingsView: View {
             model.setActiveBackend(kind)
         } label: {
             HStack(spacing: 12) {
-                if kind == .siriRemote, let photo = SiriRemoteImageResource.image {
+                if kind == .xiaomi, let photo = RC003ImageResource.image {
+                    Image(nsImage: photo)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 34, height: 68)
+                } else if kind == .siriRemote, let photo = SiriRemoteImageResource.image {
                     Image(nsImage: photo)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -495,6 +510,92 @@ struct SettingsView: View {
         }
     }
 
+    private var siriRemoteNativeMicSetupCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: (model.isSiriRemoteUpstreamAudioReady ||
+                                   model.isSiriRemoteNativeMicConfigured)
+                      ? "checkmark.circle.fill"
+                      : "waveform.badge.mic")
+                    .foregroundStyle((model.isSiriRemoteUpstreamAudioReady ||
+                                      model.isSiriRemoteNativeMicConfigured) ? .green : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("remote.backend.siri_native_setup_title")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(model.isSiriRemoteUpstreamAudioReady
+                        ? "remote.backend.siri_upstream_ready"
+                        : (model.isSiriRemoteNativeMicConfigured
+                        ? (model.isSiriRemoteNativeMicCaptureRunning
+                            ? "remote.backend.siri_native_capture_running"
+                            : (model.isSiriRemoteBuiltinMicFallbackRunning
+                               ? "remote.backend.siri_builtin_fallback_running"
+                               : "remote.backend.siri_native_setup_enabled"))
+                         : "remote.backend.siri_native_setup_disabled"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+            }
+
+            Button {
+                model.setSiriRemoteNativeMicConfigured(!model.isSiriRemoteNativeMicConfigured)
+            } label: {
+                if model.isSiriRemoteNativeMicSetupRunning {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Text(model.isSiriRemoteNativeMicConfigured
+                         ? "remote.backend.siri_native_setup_disable"
+                         : "remote.backend.siri_native_setup_enable")
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.isSiriRemoteNativeMicSetupRunning)
+
+            if model.siriRemoteNativeMicSetupFailed {
+                Text("remote.backend.siri_native_setup_failed")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red)
+            }
+
+            Text("remote.backend.siri_native_setup_hint")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !model.isSiriRemotePacketLoggerAvailable && !model.isSiriRemoteUpstreamAudioReady {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("remote.backend.siri_packetlogger_missing")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button("remote.backend.siri_packetlogger_guide") {
+                    model.openSiriRemoteNativeMicGuide(using: localization)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                HStack(spacing: 8) {
+                    Button("remote.backend.siri_packetlogger_download") {
+                        model.openPacketLoggerDownloadPage()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("remote.backend.siri_packetlogger_refresh") {
+                        model.refreshSiriRemoteNativeMicAvailability()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+    }
+
     private var siriRemoteConnectionPanel: some View {
         GlassPanel {
             VStack(spacing: 16) {
@@ -520,10 +621,8 @@ struct SettingsView: View {
                         .stroke(Color.accentColor.opacity(0.65), lineWidth: 1)
                 }
 
-                Image(systemName: "appletvremote.gen4.fill")
-                    .font(.system(size: 68, weight: .regular))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(height: 166)
+                SiriRemotePhoto()
+                    .frame(width: 82, height: 166)
 
                 VStack(alignment: .leading, spacing: 9) {
                     connectionStatusLine(
@@ -548,6 +647,8 @@ struct SettingsView: View {
                         tint: .blue
                     )
                 }
+
+                siriRemoteNativeMicSetupCard
 
                 Button {
                     model.reconnect()
@@ -599,6 +700,31 @@ struct SettingsView: View {
                     .labelsHidden()
                     .frame(maxWidth: 270)
                 }
+
+                HStack(spacing: 14) {
+                    Text("audio.karaoke.title")
+                        .frame(width: 92, alignment: .leading)
+                    Picker("", selection: Binding(
+                        get: { settings.karaokeOutputDeviceUID },
+                        set: { value in
+                            settings.karaokeOutputDeviceUID = value
+                            model.applyAudioSettings(reason: "karaoke_output_changed")
+                        }
+                    )) {
+                        Text("audio.karaoke.disabled").tag("")
+                        ForEach(model.audioDevices, id: \.uid) { device in
+                            Text(device.name).tag(device.uid)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 270)
+                }
+
+                Text("audio.karaoke.help")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 106)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 14) {
@@ -685,11 +811,75 @@ struct SettingsView: View {
                     .compatibilityButtonStyle(.standard)
                 }
 
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: doubaoDriverIsInstalled ? "checkmark.shield.fill" : "shippingbox")
+                        .foregroundStyle(doubaoDriverIsInstalled ? .green : .orange)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("audio.compatibility.driver_title")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(doubaoDriverStatusKey)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 8) {
+                        Button("audio.compatibility.driver_install") {
+                            model.installDoubaoDriver()
+                        }
+                        .compatibilityButtonStyle(.standard)
+                        .disabled(
+                            model.isDoubaoDriverOperationRunning ||
+                            !DoubaoDriverInstallPolicy.canInstall(
+                                state: model.doubaoDriverState,
+                                sourceAvailable: DoubaoDriverManager.sourceURL() != nil
+                            )
+                        )
+                        Button("audio.compatibility.driver_uninstall") {
+                            model.uninstallDoubaoDriver()
+                        }
+                        .compatibilityButtonStyle(.standard)
+                        .disabled(
+                            model.isDoubaoDriverOperationRunning ||
+                            !DoubaoDriverInstallPolicy.canUninstall(state: model.doubaoDriverState)
+                        )
+                    }
+                }
+
+                if model.isDoubaoDriverOperationRunning {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if model.doubaoDriverOperationFailed {
+                    Text("audio.compatibility.driver_operation_failed")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                }
+
                 Text("audio.compatibility.help_plain")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private var doubaoDriverIsInstalled: Bool {
+        if case .installed = model.doubaoDriverState { return true }
+        return false
+    }
+
+    private var doubaoDriverStatusKey: LocalizedStringKey {
+        switch model.doubaoDriverState {
+        case .installed:
+            return "audio.compatibility.driver_installed"
+        case .notInstalled:
+            return DoubaoDriverManager.sourceURL() == nil
+                ? "audio.compatibility.driver_not_available"
+                : "audio.compatibility.driver_not_installed"
+        case .invalid:
+            return "audio.compatibility.driver_invalid"
         }
     }
 
@@ -723,19 +913,17 @@ struct SettingsView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 16) {
-                        Group {
-                            if model.activeBackendKind == .siriRemote {
-                                siriRemoteMappingGrid
-                            } else {
-                                RemoteMappingCanvas(
-                                    selectedButton: $selectedRemoteButton,
-                                    activeButtons: model.activeRemoteButtons,
-                                    voiceActive: model.isStreaming,
-                                    actionSummary: mappingActionSummary,
-                                    onEdit: beginMappingEdit
-                                )
-                            }
-                        }
+                        RemoteMappingCanvas(
+                            selectedButton: $selectedRemoteButton,
+                            activeButtons: model.activeBackendKind == .siriRemote
+                                ? model.activeSiriRemoteButtons
+                                : model.activeRemoteButtons,
+                            supportedButtons: Set(model.activeBackendKind.supportedButtons),
+                            usesSiriRemotePhoto: model.activeBackendKind == .siriRemote,
+                            voiceActive: model.isStreaming,
+                            actionSummary: mappingActionSummary,
+                            onEdit: beginMappingEdit
+                        )
                         .onReceive(model.$activeRemoteButtons) { buttons in
                             guard model.activeBackendKind == .xiaomi else { return }
                             selectedRemoteButton = MappingSelectionPolicy.selection(
@@ -1042,6 +1230,22 @@ struct SettingsView: View {
                 }
                 .help(localization.text("connection.voice_fn_tap.hint"))
 
+                VStack(alignment: .leading, spacing: 2) {
+                    Picker("connection.voice_key.mode.title", selection: Binding(
+                        get: { settings.voiceKeyMode },
+                        set: { model.setVoiceKeyMode($0) }
+                    )) {
+                        ForEach(VoiceKeyMode.allCases) { mode in
+                            Text(localization.text(mode.localizationKey)).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    Text("connection.voice_key.mode.hint")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
                 Spacer(minLength: 0)
 
                 Button("common.action.restore_defaults") {
@@ -1116,6 +1320,8 @@ struct SettingsView: View {
             .padding(.vertical, 8)
             .frame(width: fillsWidth ? nil : 232, alignment: .leading)
             .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
+            // Keep the whole card responsive, including its padding and background.
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .background(
                 selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.045),
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1258,6 +1464,25 @@ struct SettingsView: View {
                     trigger: trigger,
                     configured: configured
                 )
+            }
+
+            if trigger == .singleClick,
+               configured.action != .disabled,
+               !configured.action.allowsRepeat {
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("button_mapping.rapid_press", isOn: Binding(
+                        get: { settings.allowsRapidPress(for: button) },
+                        set: { settings.setAllowsRapidPress($0, for: button) }
+                    ))
+                    .font(.system(size: 13, weight: .medium))
+                    .toggleStyle(.switch)
+                    Text("button_mapping.rapid_press_hint_short")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+                .help(localization.text("button_mapping.rapid_press_help"))
             }
 
             if button == .power && trigger == .singleClick && settings.experimentalContinuousRecordingEnabled {
@@ -1987,6 +2212,7 @@ struct SettingsView: View {
         } content: {
             CompatibilityGlassContainer(spacing: 14) {
                 VStack(spacing: 14) {
+                    statisticsProfileSummary
                     statisticsPeriodContent
                     voiceSessionRankingCard
                 }
@@ -2036,6 +2262,14 @@ struct SettingsView: View {
                                 .font(.system(.body, design: .rounded).weight(.semibold))
                                 .monospacedDigit()
 
+                                if let applicationName = record.applicationName,
+                                   !applicationName.isEmpty {
+                                    Text(applicationName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
                                 Spacer(minLength: 12)
 
                                 Text(voiceSessionDateText(record.endedAt))
@@ -2050,6 +2284,36 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private var statisticsProfileSummary: some View {
+        GlassPanel {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    UsageStatisticCard(
+                        systemImage: "keyboard",
+                        title: localization.text("statistics.metric.button_count"),
+                        value: buttonPressCountText(for: .total),
+                        tint: .blue
+                    )
+                    UsageStatisticCard(
+                        systemImage: "waveform",
+                        title: localization.text("statistics.metric.voice_duration"),
+                        value: voiceDurationText(for: .total),
+                        tint: .orange
+                    )
+                    UsageStatisticCard(
+                        systemImage: "calendar",
+                        title: localization.text("statistics.metric.week_button_count"),
+                        value: localizedNumber(settings.usageStatistics(for: .thisWeek).buttonPressCount),
+                        tint: .green
+                    )
+                }
+                Text("statistics.calendar.title")
+                    .font(.headline)
+                ProfileActivityHeatmap(days: settings.dailyUsageStatistics(days: 180))
             }
         }
     }
@@ -2165,7 +2429,7 @@ struct SettingsView: View {
                                         Text("about.version.current")
                                             .font(.subheadline)
                                             .foregroundStyle(.secondary)
-                                        Text(currentVersion)
+                                        Text(currentVersionWithBuild)
                                             .font(.system(size: 28, weight: .semibold))
                                             .monospacedDigit()
                                             .contentShape(Rectangle())
@@ -2267,6 +2531,51 @@ struct SettingsView: View {
                                 Button("about.configuration.export", action: exportConfiguration)
                                     .compatibilityButtonStyle(.standard)
                                     .frame(width: 92)
+                            }
+                            .padding(.vertical, 10)
+
+                            Divider()
+
+                            HStack(spacing: 14) {
+                                Image(systemName: "rectangle.portrait.and.arrow.forward")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 34)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("about.preferences.launch_at_login")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("about.preferences.launch_at_login_help")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if loginItemService.requiresApproval {
+                                        Text("about.preferences.launch_at_login_requires_approval")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else if loginItemService.didFailToUpdate {
+                                        Text("about.preferences.launch_at_login_update_failed")
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Spacer(minLength: 16)
+                                VStack(alignment: .trailing, spacing: 8) {
+                                    Toggle("", isOn: Binding(
+                                        get: { loginItemService.isEnabled },
+                                        set: { loginItemService.setEnabled($0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    if loginItemService.requiresApproval {
+                                        Button(
+                                            "about.preferences.launch_at_login_open_system_settings",
+                                            action: loginItemService.openLoginItemsSettings
+                                        )
+                                        .compatibilityButtonStyle(.standard)
+                                    }
+                                }
                             }
                             .padding(.vertical, 10)
 
@@ -2473,6 +2782,18 @@ struct SettingsView: View {
         Bundle.main.object(
             forInfoDictionaryKey: "CFBundleShortVersionString"
         ) as? String ?? localization.text("common.value.unknown")
+    }
+
+    private var currentVersionWithBuild: String {
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else {
+            return currentVersion
+        }
+        return String(
+            format: localization.text("about.version.current_with_build"),
+            locale: localization.locale,
+            arguments: [currentVersion, build]
+        )
     }
 
     private func languageTitle(_ language: AppLanguage) -> String {
@@ -3201,6 +3522,28 @@ private struct UsageStatisticCard: View {
     }
 }
 
+private struct ProfileActivityHeatmap: View {
+    let days: [UsageStatisticsBucket]
+
+    private var maximum: UInt64 {
+        max(1, days.map { $0.statistics.buttonPressCount }.max() ?? 1)
+    }
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 30), spacing: 3) {
+            ForEach(days) { day in
+                let ratio = Double(day.statistics.buttonPressCount) / Double(maximum)
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor.opacity(day.statistics.buttonPressCount == 0 ? 0.08 : 0.2 + 0.75 * ratio))
+                    .frame(height: 9)
+                    .help("\(day.statistics.buttonPressCount)")
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Recent activity")
+    }
+}
+
 private struct UsageChartPoint: Identifiable {
     let date: Date
     let label: String
@@ -3372,6 +3715,28 @@ private enum SiriRemoteImageResource {
         }
         return NSImage(contentsOf: url)
     }()
+}
+
+private struct SiriRemotePhoto: View {
+    var body: some View {
+        Group {
+            if let photo = SiriRemoteImageResource.image {
+                Image(nsImage: photo)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .scaleEffect(RemoteMappingLayout.siriRemoteScale)
+                    .clipped()
+            } else {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.quaternary)
+                    .overlay {
+                        Image(systemName: "appletvremote.gen4.fill")
+                            .font(.system(size: 54))
+                            .foregroundStyle(.secondary)
+                    }
+            }
+        }
+    }
 }
 
 private struct RC003Photo: View {

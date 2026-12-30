@@ -48,6 +48,13 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
     var onBatteryLevelChange: ((Int?) -> Void)?
     /// 连接状态变化回调（HID 设备匹配/移除时触发）
     var onConnectionStateChange: ((Bool) -> Void)?
+    /// 原生 HCI 捕获进程状态（不是蓝牙连接状态）。
+    var onNativeMicCaptureStateChange: ((Bool) -> Void)?
+    /// 上游 Apple Remote 音频 Helper/HCI 服务状态。
+    var onUpstreamAudioStatus: ((String) -> Void)?
+    /// 原生捕获空闲时的内置麦克风降级流。
+    var onBuiltinMicFallbackSamples: (([Float], Double) -> Void)?
+    var onBuiltinMicFallbackStateChange: ((Bool) -> Void)?
     /// 音频流自身结束（用于在按键 release 丢失时关闭上层语音会话）
     var onVoiceStreamEnded: (() -> Void)?
 
@@ -58,9 +65,8 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
 
     private let appleVendorID = 0x004C
 
-    /// 已知 Siri Remote / Apple TV Remote 产品 ID（VibeRemote 实测；产品名优先于 ID，
-    /// 因为 Apple 在相近配件上复用 ID）
-    private static let knownProductIDs: Set<Int> = [
+    /// 已知 Siri Remote / Apple TV Remote 产品 ID（VibeRemote 实测）。
+    private nonisolated static let knownProductIDs: Set<Int> = [
         0x0221, 0x0255, 0x0266, 0x0267, 0x026D,
         0x0C4E, 0x0C4F, 0x030D, 0x030E, 0x0314, 0x0315,
     ]
@@ -73,6 +79,8 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
     private lazy var batteryReader = SiriRemoteBatteryReader()
     private var batteryRefreshTimer: Timer?
     private var started = false
+    /// HID manager 是否成功打开。权限变化或系统睡眠唤醒后可能失效，由健康检查自动重建。
+    private var detectionOpen = false
 
     /// 音频报告回调注册（M3 使用；按键接口在 M2 可用）
     private var audioReportRegistrations: [ObjectIdentifier: (buffer: UnsafeMutablePointer<UInt8>, size: Int)] = [:]
@@ -81,6 +89,19 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
     private var opusDecoder: OpusDecoder?
     /// 当前是否处于语音会话（0xFA 流活跃）
     private var voiceActive = false
+    /// 原生 HCI 路径收到帧后，Direct HID 路径只保留为未交付主机的回退，避免重复音频。
+    private var nativeAudioFrameSeen = false
+    /// PacketLogger/HCI 捕获路径；复用现有 Opus 解码与虚拟音频输出。
+    private let nativeMicCapture = SiriRemoteNativeMicCapture()
+    /// Upstream's packet-capture pipeline. It is preferred whenever the signed
+    /// helper/HCI service is ready; the legacy direct-HID/PacketLogger path
+    /// remains a runtime fallback for older installations.
+    private let upstreamAudioClient = AppleRemoteAudioClient()
+    private var upstreamAudioCaptureActive = false
+    private let builtinMicFallback = SiriRemoteBuiltinMicFallback()
+    /// Optional IPC for the system-wide Siri Remote Mic HAL. The app-level
+    /// VirtualAudioOutput remains authoritative when no HAL is installed.
+    private let sharedMicRing = SiriRemoteMicSharedRingWriter()
     /// 按键状态去重：Siri Remote 会在多个镜像接口重复报告同一按键，只在状态翻转时发出
     private var buttonState: [RemoteButton: Bool] = [:]
 
@@ -89,33 +110,133 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
     func start() {
         guard !started else { return }
         started = true
+        sharedMicRing.start()
+        nativeMicCapture.onAudioSamples = { [weak self] samples, sampleRate in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.nativeAudioFrameSeen = true
+                self.sharedMicRing.writeRemote(samples)
+                self.onAudioSamples?(samples, sampleRate)
+            }
+        }
+        upstreamAudioClient.onSamples = { [weak self] samples in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.nativeAudioFrameSeen = true
+                let floats = samples.map { Float($0) / Float(Int16.max) }
+                self.onAudioSamples?(floats, 16_000)
+            }
+        }
+        upstreamAudioClient.onStatus = { status in
+            AppLogger.shared.write("APPLE REMOTE AUDIO upstream_status=\(status)")
+            Task { @MainActor [weak self] in
+                self?.onUpstreamAudioStatus?(status)
+            }
+        }
+        upstreamAudioClient.start()
+        nativeMicCapture.onCaptureStateChange = { [weak self] running in
+            Task { @MainActor [weak self] in
+                self?.onNativeMicCaptureStateChange?(running)
+            }
+        }
+        builtinMicFallback.onAudioSamples = { [weak self] samples, sampleRate in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sharedMicRing.writeBuiltin(samples)
+                self.onBuiltinMicFallbackSamples?(samples, sampleRate)
+            }
+        }
+        builtinMicFallback.onStateChange = { [weak self] running in
+            Task { @MainActor [weak self] in
+                self?.sharedMicRing.setBuiltinActive(running)
+                self?.onBuiltinMicFallbackStateChange?(running)
+            }
+        }
+        refreshNativeMicCapture()
         startDetection()
     }
 
     func stop() {
         guard started else { return }
         started = false
+        nativeMicCapture.stopVoice()
+        nativeMicCapture.stop()
+        upstreamAudioClient.stop()
+        upstreamAudioCaptureActive = false
+        onUpstreamAudioStatus?("stopped")
+        builtinMicFallback.stop()
+        sharedMicRing.stop()
         disconnectAll()
     }
 
     // MARK: - 麦克风（M3 实现）
 
     func startMicrophone() {
-        // 0xAF input-enable 已在接口打开时写入；首次使用时初始化解码器
-        if opusDecoder == nil {
-            opusDecoder = try? OpusDecoder()
-        }
-        guard opusDecoder != nil else {
+        guard !devices.isEmpty else {
             voiceActive = false
-            AppLogger.shared.write("SIRI REMOTE voice unavailable reason=opus_decoder_init_failed")
+            sharedMicRing.setRemoteActive(false)
+            AppLogger.shared.write("SIRI REMOTE voice unavailable reason=no_connected_hid_interface")
             onVoiceStreamEnded?()
             return
         }
+        // 0xAF input-enable 已在接口打开时写入。上游 HCI helper 使用自己的
+        // libopus 解码器，因此本地 AVAudioConverter 仅作为 Direct HID 降级，
+        // 不能在上游路径启动前把语音会话拦截掉。
+        if opusDecoder == nil {
+            opusDecoder = try? OpusDecoder()
+        }
+        if upstreamAudioClient.beginCapture() {
+            voiceActive = true
+            nativeAudioFrameSeen = false
+            sharedMicRing.setRemoteActive(true)
+            upstreamAudioCaptureActive = true
+            AppLogger.shared.write("SIRI REMOTE voice_capture route=upstream_packet_helper")
+            return
+        }
+
+        guard opusDecoder != nil else {
+            voiceActive = false
+            sharedMicRing.setRemoteActive(false)
+            upstreamAudioCaptureActive = false
+            AppLogger.shared.write(
+                "SIRI REMOTE voice unavailable reason=upstream_unavailable_and_direct_decoder_missing"
+            )
+            onVoiceStreamEnded?()
+            return
+        }
+
         voiceActive = true
+        nativeAudioFrameSeen = false
+        sharedMicRing.setRemoteActive(true)
+        upstreamAudioCaptureActive = false
+        nativeMicCapture.startVoice()
+        AppLogger.shared.write("SIRI REMOTE voice_capture route=legacy_fallback")
     }
 
     func stopMicrophone() {
         voiceActive = false
+        sharedMicRing.setRemoteActive(false)
+        if upstreamAudioCaptureActive {
+            upstreamAudioClient.stopCapture()
+            upstreamAudioCaptureActive = false
+        } else {
+            nativeMicCapture.stopVoice()
+        }
+    }
+
+    /// Refresh the native capture process after the user changes the HCI setup
+    /// from Settings.  Do not launch PacketLogger when the trace preference is
+    /// disabled; Direct HID remains the only fallback in that state.
+    func refreshNativeMicCapture() {
+        guard started else { return }
+        nativeMicCapture.stop()
+        builtinMicFallback.stop()
+        guard SiriRemoteNativeMicCapture.hciTraceConfigurationPresent() else {
+            AppLogger.shared.write("SIRI REMOTE native mic capture skipped reason=trace_not_configured")
+            return
+        }
+        nativeMicCapture.start()
+        builtinMicFallback.start()
     }
 
     // MARK: - 设备发现
@@ -152,6 +273,7 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
 
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        detectionOpen = result == kIOReturnSuccess
         if result == kIOReturnNotPermitted {
             AppLogger.shared.write("SIRI REMOTE detection denied input_monitoring_required=true")
         } else if result != kIOReturnSuccess {
@@ -188,8 +310,10 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
             IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         }
         hidManager = nil
+        detectionOpen = false
         if voiceActive {
             voiceActive = false
+            sharedMicRing.setRemoteActive(false)
             onVoiceStreamEnded?()
         }
         batteryLevel = nil
@@ -209,14 +333,11 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
         let usagePage = Self.property(kIOHIDPrimaryUsagePageKey, of: device) ?? 0
         let usage = Self.property(kIOHIDPrimaryUsageKey, of: device) ?? 0
 
-        // 产品名优先：Apple 在相近配件上复用 product ID
-        let isLikelyRemote: Bool
-        if let productName, !productName.isEmpty {
-            isLikelyRemote = Self.isLikelyRemoteName(productName)
-        } else {
-            isLikelyRemote = Self.knownProductIDs.contains(product)
-        }
-        guard vendor == appleVendorID, isLikelyRemote else { return }
+        guard Self.isSupportedDevice(
+            vendorID: vendor,
+            productID: product,
+            productName: productName
+        ) else { return }
 
         devices[id] = device
         deviceNames[id] = productName ?? String(format: "0x%04X", product)
@@ -316,6 +437,7 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
             batteryReader.cancel()
             if voiceActive {
                 voiceActive = false
+                sharedMicRing.setRemoteActive(false)
                 onVoiceStreamEnded?()
             }
             batteryLevel = nil
@@ -349,7 +471,15 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
     }
 
     private func recoverFromStaleInterfacesIfNeeded() {
-        guard started, !deviceRegistryIDs.isEmpty else { return }
+        guard started else { return }
+        guard detectionOpen else {
+            AppLogger.shared.write("SIRI REMOTE HID manager is not open; restarting discovery")
+            disconnectAll()
+            guard started else { return }
+            startDetection()
+            return
+        }
+        guard !deviceRegistryIDs.isEmpty else { return }
         let hasStaleInterface = deviceRegistryIDs.values.contains { registryID in
             let service = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(registryID))
             guard service != IO_OBJECT_NULL else { return true }
@@ -385,7 +515,7 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
     nonisolated static func identifyButton(page: UInt32, usage: UInt32) -> RemoteButton? {
         switch (page, usage) {
         // Generic Desktop
-        case (0x01, 0x86), (0x01, 0x40): return .menu
+        case (0x01, 0x86), (0x01, 0x40): return .back
         // Consumer
         case (0x0C, 0x04): return .voice          // Siri（实际）
         case (0x0C, 0x60), (0x0C, 0x223): return .tv
@@ -399,7 +529,9 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
         case (0x0C, 0xEA): return .volumeDown
         case (0x0C, 0xE2), (0x0C, 0x20): return .mute
         case (0x0C, 0x30): return .power
-        case (0x0C, 0x40): return .menu
+        // 第三代 Siri Remote 已用 Back 键取代旧款 Menu 键；部分 macOS HID
+        // 桥仍会把它报告为旧 Menu usage，因此统一归一到同一个 Back 映射。
+        case (0x0C, 0x40): return .back
         case (0x0C, 0x224): return .back
         // Button Page
         case (0x09, 0x01): return .ok
@@ -423,10 +555,15 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
                 guard let decoder = opusDecoder, voiceActive,
                       let samples = try? decoder.decode(packet)
                 else { continue }
+                // Native HCI capture is authoritative once it produces a frame. Direct HID is
+                // retained as a fallback for hosts that expose the audio report normally.
+                guard !nativeAudioFrameSeen else { continue }
+                sharedMicRing.writeRemote(samples)
                 onAudioSamples?(samples, 48_000)
             case .ended:
                 if voiceActive {
                     voiceActive = false
+                    sharedMicRing.setRemoteActive(false)
                     onVoiceStreamEnded?()
                 }
             }
@@ -495,7 +632,11 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
 
     private func refreshBatteryLevelUsingBluetooth() {
         guard !devices.isEmpty else { return }
-        batteryReader.read { [weak self] level in
+        batteryReader.read(
+            remoteName: devices.values.first.flatMap { device in
+                deviceNames[ObjectIdentifier(device)]
+            }
+        ) { [weak self] level in
             guard let self, !self.devices.isEmpty, let level else { return }
             self.batteryLevel = level
         }
@@ -544,13 +685,38 @@ final class SiriRemoteBackend: @MainActor RemoteBackend {
             || lowered.contains("apple tv")
     }
 
+    /// 设备筛选策略：优先接受已知 Apple Remote 产品 ID，同时允许名称明确表明为遥控器的
+    /// 新型号。这避免系统把产品名暴露成通用字符串时误拒已知型号，也不会接管其他厂商 HID。
+    nonisolated static func isSupportedDevice(
+        vendorID: Int,
+        productID: Int,
+        productName: String?
+    ) -> Bool {
+        guard vendorID == 0x004C else { return false }
+        return knownProductIDs.contains(productID)
+            || (productName.map(isLikelyRemoteName) ?? false)
+    }
+
+    nonisolated static func integerValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        if let int = value as? Int {
+            return int
+        }
+        if let uint = value as? UInt32 {
+            return Int(uint)
+        }
+        return nil
+    }
+
     nonisolated static func property(_ key: String, of device: IOHIDDevice) -> Int? {
         let value = IOHIDDeviceGetProperty(device, key as CFString)
-        return value as? Int
+        return integerValue(value)
     }
 
     nonisolated static func stringProperty(_ key: String, of device: IOHIDDevice) -> String? {
         let value = IOHIDDeviceGetProperty(device, key as CFString)
-        return value as? String
+        return value as? String ?? (value as? NSString).map(String.init)
     }
 }

@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="${0:A:h:h}"
 source "$ROOT/scripts/release-variant.sh"
+source "$ROOT/scripts/stapler-validate.sh"
 if [[ "$#" -gt 1 ]]; then
   print -u2 "usage: $0 [APP]"
   exit 1
@@ -10,6 +11,8 @@ fi
 APP="${1:-$RELEASE_OUTPUT_DIR/Remote Mic.app}"
 PLIST="$APP/Contents/Info.plist"
 BINARY="$APP/Contents/MacOS/RemoteMic"
+APPLE_REMOTE_AUDIO_HELPER="$APP/Contents/Helpers/SayAllAppleRemoteAudioCapture"
+APPLE_REMOTE_HCI_SERVICE="$APP/Contents/Helpers/SayAllAppleRemoteHCIService"
 SPARKLE_FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
 EXPECTED_DEVELOPER_TEAM_ID="${EXPECTED_DEVELOPER_TEAM_ID:-}"
 REQUIRE_DEVELOPER_ID_SIGNING="${REQUIRE_DEVELOPER_ID_SIGNING:-0}"
@@ -35,6 +38,10 @@ fi
 test -d "$APP"
 test -f "$PLIST"
 test -x "$BINARY"
+test -x "$APPLE_REMOTE_AUDIO_HELPER"
+test -x "$APPLE_REMOTE_HCI_SERVICE"
+test "$(codesign -dvv "$APPLE_REMOTE_HCI_SERVICE" 2>&1 | sed -n 's/^Identifier=//p')" = \
+  "com.hd838a.SayAll.AppleRemoteHCIService"
 test -d "$SPARKLE_FRAMEWORK"
 test -x "$SPARKLE_FRAMEWORK/Versions/B/Sparkle"
 test -x "$SPARKLE_FRAMEWORK/Versions/B/Autoupdate"
@@ -56,6 +63,14 @@ test -f "$APP/Contents/Resources/COPYRIGHT.md"
 test -f "$APP/Contents/Resources/LOGO-LICENSE.md"
 test -f "$APP/Contents/Resources/FirstInstallGuide.md"
 test -f "$APP/Contents/Resources/RC003-remote-photo.png"
+if [[ -d "$APP/Contents/Resources/MiRemoteV2ch.driver" ]]; then
+  DRIVER="$APP/Contents/Resources/MiRemoteV2ch.driver"
+  test -f "$DRIVER/Contents/Info.plist"
+  test -x "$DRIVER/Contents/MacOS/MiRemoteV2ch"
+  test "$(plutil -extract CFBundleIdentifier raw -o - "$DRIVER/Contents/Info.plist")" = \
+    "com.hd838a.MiRemoteV2ch"
+  codesign --verify --deep --strict "$DRIVER"
+fi
 test -f "$APP/Contents/Resources/AppIcon.icns"
 test -f "$APP/Contents/Resources/StatusIconTemplate.png"
 test -f "$APP/Contents/Resources/StatusIconTemplate@2x.png"
@@ -132,6 +147,8 @@ test "$(plutil -extract SUAutomaticallyUpdate raw -o - "$PLIST")" = "false"
 test "$(plutil -extract SUAllowsAutomaticUpdates raw -o - "$PLIST")" = "false"
 test -n "$(plutil -extract SUPublicEDKey raw -o - "$PLIST")"
 codesign --verify --deep --strict "$APP"
+codesign --verify --strict "$APPLE_REMOTE_AUDIO_HELPER"
+codesign --verify --strict "$APPLE_REMOTE_HCI_SERVICE"
 if [[ "$REQUIRE_DEVELOPER_ID_SIGNING" == "1" ]]; then
   SIGNATURE_DETAILS="$(codesign -dvvv "$APP" 2>&1)"
   print -r -- "$SIGNATURE_DETAILS" | rg -q '^Authority=Developer ID Application:'
@@ -168,7 +185,7 @@ if [[ "$RELEASE_VARIANT" == "intel" ]]; then
   done
 fi
 
-EXPECTED_APP_FILES=$'Contents/Info.plist\nContents/MacOS/RemoteMic\nContents/Resources/AppIcon.icns\nContents/Resources/COPYRIGHT.md\nContents/Resources/FirstInstallGuide.md\nContents/Resources/LICENSE.md\nContents/Resources/LOGO-LICENSE.md\nContents/Resources/RC003-remote-photo.png\nContents/Resources/README.md\nContents/Resources/StatusIconActiveTemplate.png\nContents/Resources/StatusIconActiveTemplate@2x.png\nContents/Resources/StatusIconTemplate.png\nContents/Resources/StatusIconTemplate@2x.png\nContents/Resources/TECHNICAL.md\nContents/Resources/THIRD_PARTY_NOTICES.md\nContents/Resources/TROUBLESHOOTING.md\nContents/_CodeSignature/CodeResources'
+EXPECTED_APP_FILES=$'Contents/Info.plist\nContents/Helpers/SayAllAppleRemoteAudioCapture\nContents/Helpers/SayAllAppleRemoteHCIService\nContents/MacOS/RemoteMic\nContents/Resources/AppIcon.icns\nContents/Resources/COPYRIGHT.md\nContents/Resources/FirstInstallGuide.md\nContents/Resources/LICENSE.md\nContents/Resources/LOGO-LICENSE.md\nContents/Resources/RC003-remote-photo.png\nContents/Resources/README.md\nContents/Resources/StatusIconActiveTemplate.png\nContents/Resources/StatusIconActiveTemplate@2x.png\nContents/Resources/StatusIconTemplate.png\nContents/Resources/StatusIconTemplate@2x.png\nContents/Resources/TECHNICAL.md\nContents/Resources/THIRD_PARTY_NOTICES.md\nContents/Resources/TROUBLESHOOTING.md\nContents/_CodeSignature/CodeResources'
 while IFS= read -r expected_file; do
   test -f "$APP/$expected_file"
 done <<< "$EXPECTED_APP_FILES"
@@ -186,7 +203,7 @@ if rg -a -q '/Users/[^/[:space:]]+|/tmp/remote-bridge|AA:BB:CC:DD:EE:FF' "$APP/C
 fi
 
 if [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
-  xcrun stapler validate "$APP"
+  stapler_validate_with_retry "$APP"
   /usr/sbin/spctl -a -vv -t open --context context:primary-signature "$APP"
 fi
 

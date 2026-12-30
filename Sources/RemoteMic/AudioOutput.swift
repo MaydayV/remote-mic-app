@@ -31,6 +31,12 @@ enum CoreAudioDeviceCatalog {
         }
     }
 
+    static func builtInInputDevice() -> AudioDeviceInfo? {
+        withPropertyLock {
+            inputDevices().first { transportType(for: $0.id) == kAudioDeviceTransportTypeBuiltIn }
+        }
+    }
+
     private static func devicesLocked(scope: AudioObjectPropertyScope) -> [AudioDeviceInfo] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -117,7 +123,10 @@ enum CoreAudioDeviceCatalog {
         }
     }
 
-    static func preferredFallbackInput(excludingUID excludedUID: String) -> AudioDeviceInfo? {
+    static func preferredFallbackInput(
+        excludingUID excludedUID: String,
+        preferredUID: String? = nil
+    ) -> AudioDeviceInfo? {
         let devices = inputDevices()
         let builtInDeviceIDs = Set(devices.compactMap { device in
             transportType(for: device.id) == kAudioDeviceTransportTypeBuiltIn ? device.id : nil
@@ -125,7 +134,8 @@ enum CoreAudioDeviceCatalog {
         return DefaultInputFallbackPolicy.preferredFallback(
             in: devices,
             excludingUID: excludedUID,
-            builtInDeviceIDs: builtInDeviceIDs
+            builtInDeviceIDs: builtInDeviceIDs,
+            preferredUID: preferredUID
         )
     }
 
@@ -233,41 +243,6 @@ enum CoreAudioDeviceCatalog {
     }
 }
 
-enum SystemAudioSuspensionReason: String, Hashable {
-    case screenSleeping = "screen_sleeping"
-    case sessionInactive = "session_inactive"
-    case systemSleeping = "system_sleeping"
-}
-
-enum SystemAudioLifecycleEvent: String {
-    case screenDidSleep = "screen_did_sleep"
-    case screenDidWake = "screen_did_wake"
-    case sessionDidResignActive = "session_did_resign_active"
-    case sessionDidBecomeActive = "session_did_become_active"
-    case systemWillSleep = "system_will_sleep"
-    case systemDidWake = "system_did_wake"
-
-    var suspensionReason: SystemAudioSuspensionReason {
-        switch self {
-        case .screenDidSleep, .screenDidWake:
-            return .screenSleeping
-        case .sessionDidResignActive, .sessionDidBecomeActive:
-            return .sessionInactive
-        case .systemWillSleep, .systemDidWake:
-            return .systemSleeping
-        }
-    }
-
-    var isSuspending: Bool {
-        switch self {
-        case .screenDidSleep, .sessionDidResignActive, .systemWillSleep:
-            return true
-        case .screenDidWake, .sessionDidBecomeActive, .systemDidWake:
-            return false
-        }
-    }
-}
-
 struct SystemAudioSuspensionState {
     private(set) var reasons = Set<SystemAudioSuspensionReason>()
 
@@ -296,13 +271,27 @@ enum VirtualAudioConnectionLifecyclePolicy {
         siriRemoteVoiceActive: Bool = false,
         bluetoothVoiceActive: Bool = false,
         testToneActive: Bool,
-        systemSuspended: Bool = false
+        systemSuspended: Bool = false,
+        keepAliveWhileConnected: Bool = true
     ) -> Bool {
         if bluetoothVoiceActive || siriRemoteVoiceActive || testToneActive {
             return true
         }
+        guard keepAliveWhileConnected else { return false }
         let anyBridgeReady = readyBluetoothBridgeCount > 0 || siriRemoteReady
         return anyBridgeReady && !systemSuspended
+    }
+}
+
+/// A default-system-output notification is emitted when macOS changes its
+/// routing, even when our explicitly selected output remains healthy. Avoid
+/// tearing down a working virtual output in that case.
+enum VirtualAudioRecoveryPolicy {
+    static func shouldIgnoreDefaultSystemOutputChange(
+        details: String,
+        configurationHealthy: Bool
+    ) -> Bool {
+        details == "properties=default_system_output" && configurationHealthy
     }
 }
 
@@ -333,9 +322,14 @@ enum DefaultInputFallbackPolicy {
     static func preferredFallback(
         in devices: [AudioDeviceInfo],
         excludingUID excludedUID: String,
-        builtInDeviceIDs: Set<AudioDeviceID>
+        builtInDeviceIDs: Set<AudioDeviceID>,
+        preferredUID: String? = nil
     ) -> AudioDeviceInfo? {
         let candidates = devices.filter { $0.uid != excludedUID }
+        if let preferredUID,
+           let preferred = candidates.first(where: { $0.uid == preferredUID }) {
+            return preferred
+        }
         return candidates.first { builtInDeviceIDs.contains($0.id) } ?? candidates.first
     }
 
@@ -387,6 +381,10 @@ final class VirtualAudioOutput {
     @discardableResult
     func configure(deviceUID: String) -> Bool {
         configure(deviceUID: deviceUID, sampleRate: currentSampleRate)
+    }
+
+    var isConfigurationHealthyForDiagnostics: Bool {
+        isConfigurationHealthy
     }
 
     @discardableResult
@@ -849,11 +847,14 @@ final class VirtualAudioOutput {
         return CoreAudioDeviceCatalog.deviceInfo(for: deviceID)
     }
 
-    private func logRejectedWrite() {
+    private func logRejectedWrite(reason: String = "not_ready") {
         rejectedWriteCount += 1
         let now = Date()
         guard now.timeIntervalSince(lastRejectedWriteLogDate) >= 1 else { return }
         lastRejectedWriteLogDate = now
-        AppLogger.shared.write("AUDIO WRITE rejected count=\(rejectedWriteCount) state={\(basicDiagnosticState())}")
+        AppLogger.shared.write(
+            "AUDIO WRITE rejected count=\(rejectedWriteCount) reason=\(reason) " +
+                "state={\(diagnosticState())}"
+        )
     }
 }

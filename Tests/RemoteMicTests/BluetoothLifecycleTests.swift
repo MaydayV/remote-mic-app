@@ -4,6 +4,22 @@ import Testing
 
 @Suite("Bluetooth lifecycle")
 struct BluetoothLifecycleTests {
+    @Test func batteryPollingOnlyRunsWithoutAnActiveNotificationSubscription() {
+        #expect(BluetoothBatteryPollingPolicy.interval == 300)
+        #expect(BluetoothBatteryPollingPolicy.shouldPoll(
+            supportsNotifications: false,
+            isNotifying: false
+        ))
+        #expect(BluetoothBatteryPollingPolicy.shouldPoll(
+            supportsNotifications: true,
+            isNotifying: false
+        ))
+        #expect(!BluetoothBatteryPollingPolicy.shouldPoll(
+            supportsNotifications: true,
+            isNotifying: true
+        ))
+    }
+
     @Test func generationAndPhaseRejectStaleCallbacks() {
         let phase = BluetoothLifecyclePhase.connecting(1)
         #expect(phase.acceptsDidConnect(generation: 1))
@@ -13,6 +29,70 @@ struct BluetoothLifecycleTests {
         #expect(!phase.acceptsDidConnect(generation: 2))
         #expect(BluetoothLifecyclePhase.disconnecting(1)
             .acceptsDidFailToConnect(generation: 1))
+    }
+
+    @Test func wakeRecoveryOnlyReconnectsAfterAStartedSystemWake() {
+        #expect(BluetoothWakeRecoveryPolicy.shouldForceReconnect(
+            pendingRecovery: BluetoothWakeRecoveryPolicy.pendingRecovery(
+                after: .systemDidWake,
+                current: false
+            ),
+            started: true,
+            readyBridgeCount: 0
+        ))
+        #expect(!BluetoothWakeRecoveryPolicy.shouldForceReconnect(
+            pendingRecovery: BluetoothWakeRecoveryPolicy.pendingRecovery(
+                after: .systemDidWake,
+                current: false
+            ),
+            started: false,
+            readyBridgeCount: 0
+        ))
+        #expect(!BluetoothWakeRecoveryPolicy.shouldForceReconnect(
+            pendingRecovery: BluetoothWakeRecoveryPolicy.pendingRecovery(
+                after: .screenDidWake,
+                current: false
+            ),
+            started: true,
+            readyBridgeCount: 0
+        ))
+    }
+
+    @Test func HIDMappingRecoveryBacksOffAndStopsWhenReady() {
+        #expect(HIDMappingRecoveryPolicy.retryDelays == [0.5, 1, 2, 4, 8])
+        #expect(HIDMappingRecoveryPolicy.retryDelay(
+            forAttempt: 0,
+            started: true,
+            readyBridgeCount: 1,
+            hasMatchingServices: false
+        ) == 0.5)
+        #expect(HIDMappingRecoveryPolicy.retryDelay(
+            forAttempt: 4,
+            started: true,
+            readyBridgeCount: 1,
+            hasMatchingServices: false
+        ) == 8)
+        #expect(HIDMappingRecoveryPolicy.retryDelay(
+            forAttempt: 5,
+            started: true,
+            readyBridgeCount: 1,
+            hasMatchingServices: false
+        ) == nil)
+        #expect(HIDMappingRecoveryPolicy.retryDelay(
+            forAttempt: 0,
+            started: true,
+            readyBridgeCount: 1,
+            hasMatchingServices: true
+        ) == nil)
+    }
+
+    @Test func missingHIDServicePreservesFnTapPreferenceDuringRecovery() {
+        #expect(HIDMappingRecoveryPolicy.shouldPreserveFnTapPreferenceAfterMappingFailure(
+            hasMatchingServices: false
+        ))
+        #expect(!HIDMappingRecoveryPolicy.shouldPreserveFnTapPreferenceAfterMappingFailure(
+            hasMatchingServices: true
+        ))
     }
 
     @Test func initializationCapabilitiesAndReadyAreDistinct() {

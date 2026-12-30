@@ -65,11 +65,50 @@ enum HIDDeviceMatchDecision: Equatable {
     case rejected(String)
 }
 
+/// A HID manager can remain open after wake while no matching reports arrive.
+/// Rebuild it at most twice, then leave the device alone instead of polling forever.
+final class HIDDiscoveryRecoveryWatchdog {
+    private let scheduler: HIDRemoteScheduling
+    private var task: HIDRemoteScheduledTask?
+    private(set) var attempt = 0
+
+    init(scheduler: HIDRemoteScheduling) {
+        self.scheduler = scheduler
+    }
+
+    func schedule(isWaiting: @escaping () -> Bool, rebuild: @escaping (Int) -> Void) {
+        task?.cancel()
+        task = nil
+        guard isWaiting(), attempt < 2 else { return }
+        task = scheduler.schedule(
+            afterMilliseconds: 2_000,
+            repeatingEveryMilliseconds: nil
+        ) { [weak self] in
+            guard let self, isWaiting(), self.attempt < 2 else { return }
+            self.task = nil
+            self.attempt += 1
+            rebuild(self.attempt)
+        }
+    }
+
+    func cancel(resetAttempts: Bool) {
+        task?.cancel()
+        task = nil
+        if resetAttempts { attempt = 0 }
+    }
+
+    func handleReport(accepted: Bool) {
+        guard accepted else { return }
+        cancel(resetAttempts: true)
+    }
+}
+
 final class HIDRemoteMonitor {
     private let settings: AppSettings
     private let eventSuppressor: KeyboardEventSuppressor
     private let ownsEventSuppressor: Bool
     private let scheduler: HIDRemoteScheduling
+    private let discoveryRecoveryWatchdog: HIDDiscoveryRecoveryWatchdog
     private let runtimePermissions: () -> Bool
     private let actionPerformer: (RemoteButton, ButtonTrigger, ConfiguredButtonAction) -> Bool
     private let appSwitcherSession: KeyboardInjector.AppSwitcherSession
@@ -79,6 +118,8 @@ final class HIDRemoteMonitor {
     private let targetFingerprint: String?
     private let excludedFingerprints: () -> Set<String>
     private var allowedLocationIDs: Set<UInt32>?
+    private var backOnlyMode = false
+    private var powerKeySuppressed = false
     private var manager: IOHIDManager?
     private var activeDevice: IOHIDDevice?
     private var probedDevices: [IOHIDDevice] = []
@@ -103,6 +144,7 @@ final class HIDRemoteMonitor {
     var onActiveButtons: ((UUID?, Set<RemoteButton>) -> Void)?
     var onButtonPressed: ((UUID?, String, RemoteButton) -> (profileID: UUID, shouldPerformAction: Bool)?)?
     var onInternalAction: ((UUID?, ButtonAction) -> Void)?
+    var mouseModeEdgeHandler: ((RemoteButton, RemoteEventEdge) -> Bool)?
 
     init(
         settings: AppSettings,
@@ -136,6 +178,7 @@ final class HIDRemoteMonitor {
         self.eventSuppressor = eventSuppressor
         self.ownsEventSuppressor = ownsEventSuppressor
         self.scheduler = scheduler
+        self.discoveryRecoveryWatchdog = HIDDiscoveryRecoveryWatchdog(scheduler: scheduler)
         self.runtimePermissions = runtimePermissions
         self.appSwitcherSession = KeyboardInjector.AppSwitcherSession(
             keyStatePoster: appSwitcherKeyStatePoster
@@ -171,10 +214,30 @@ final class HIDRemoteMonitor {
         IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
     }
 
-    func start(powerKeySuppressed: Bool, allowedLocationIDs: Set<UInt32>? = nil) {
-        stop()
+    func start(
+        powerKeySuppressed: Bool,
+        allowedLocationIDs: Set<UInt32>? = nil,
+        allowBackOnly: Bool = false
+    ) {
+        start(
+            powerKeySuppressed: powerKeySuppressed,
+            allowedLocationIDs: allowedLocationIDs,
+            allowBackOnly: allowBackOnly,
+            preservingDiscoveryRecovery: false
+        )
+    }
+
+    private func start(
+        powerKeySuppressed: Bool,
+        allowedLocationIDs: Set<UInt32>?,
+        allowBackOnly: Bool,
+        preservingDiscoveryRecovery: Bool
+    ) {
+        stop(resetDiscoveryRecovery: !preservingDiscoveryRecovery)
+        self.powerKeySuppressed = powerKeySuppressed
         self.allowedLocationIDs = allowedLocationIDs
-        guard settings.customMappingEnabled else {
+        backOnlyMode = allowBackOnly && !settings.customMappingEnabled
+        guard settings.customMappingEnabled || backOnlyMode else {
             updateStatus(LocalizedMessage("button_mapping.status.system_managed"))
             return
         }
@@ -184,10 +247,10 @@ final class HIDRemoteMonitor {
             "HID PERMISSIONS input=\(inputGranted) accessibility=\(accessibilityGranted)"
         )
         guard HIDPermissionGate.canMonitor(
-            mappingEnabled: settings.customMappingEnabled,
+            mappingEnabled: settings.customMappingEnabled || backOnlyMode,
             inputMonitoringGranted: inputGranted,
             accessibilityGranted: accessibilityGranted,
-            powerKeySuppressed: powerKeySuppressed
+            powerKeySuppressed: powerKeySuppressed || backOnlyMode
         ) else {
             if !inputGranted {
                 updateStatus(LocalizedMessage("button_mapping.permission.input_monitoring_required"))
@@ -200,8 +263,10 @@ final class HIDRemoteMonitor {
             return
         }
 
-        let suppressionReady = eventSuppressor.start()
-        AppLogger.shared.write("HID FILTER ready=\(suppressionReady)")
+        if settings.customMappingEnabled {
+            let suppressionReady = eventSuppressor.start()
+            AppLogger.shared.write("HID FILTER ready=\(suppressionReady)")
+        }
 
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matching = [
@@ -248,13 +313,19 @@ final class HIDRemoteMonitor {
         }
         self.manager = manager
         startPermissionMonitor()
+        scheduleDiscoveryWatchdog()
         updateStatus(LocalizedMessage("button_mapping.status.waiting_for_device"))
         AppLogger.shared.write("HID START mode=adaptive")
     }
 
     func stop() {
+        stop(resetDiscoveryRecovery: true)
+    }
+
+    private func stop(resetDiscoveryRecovery: Bool) {
         permissionMonitor?.cancel()
         permissionMonitor = nil
+        discoveryRecoveryWatchdog.cancel(resetAttempts: resetDiscoveryRecovery)
         resetInputState()
         if ownsEventSuppressor { eventSuppressor.stop() }
         probedDevices.forEach {
@@ -297,7 +368,11 @@ final class HIDRemoteMonitor {
             excludedFingerprints: excludedFingerprints()
         ) {
         case let .activate(fingerprint):
-            _ = activateDevice(device, fingerprint: fingerprint, allowManagerFallback: false)
+            if backOnlyMode {
+                probeDevice(device)
+            } else {
+                _ = activateDevice(device, fingerprint: fingerprint, allowManagerFallback: false)
+            }
         case .probe:
             probeDevice(device)
         case let .rejected(reason):
@@ -436,7 +511,7 @@ final class HIDRemoteMonitor {
             diagnosticLogger("HID REPORT rejected reason=monitor_inactive")
             return
         }
-        guard settings.customMappingEnabled else {
+        guard settings.customMappingEnabled || backOnlyMode else {
             diagnosticLogger("HID REPORT rejected reason=mapping_disabled")
             return
         }
@@ -462,6 +537,8 @@ final class HIDRemoteMonitor {
             return
         }
         let discoveryUsages: Set<UInt16>?
+        var accepted = false
+        defer { discoveryRecoveryWatchdog.handleReport(accepted: accepted) }
         if deviceFingerprint == nil, targetFingerprint == nil {
             guard let usages = parsedUsages(reportID: reportID, data: data, source: "device") else {
                 return
@@ -501,8 +578,9 @@ final class HIDRemoteMonitor {
                 source: "device",
                 usages: discoveryUsages
             )
+            accepted = true
         } else {
-            parseAndProcess(reportID: reportID, data: data, source: "device")
+            accepted = parseAndProcess(reportID: reportID, data: data, source: "device")
         }
     }
 
@@ -529,7 +607,7 @@ final class HIDRemoteMonitor {
     }
 
     func handleSimulatedReport(reportID: UInt32, data: Data) {
-        guard settings.customMappingEnabled else {
+        guard settings.customMappingEnabled || backOnlyMode else {
             diagnosticLogger("HID REPORT rejected reason=mapping_disabled source=simulated")
             return
         }
@@ -540,11 +618,39 @@ final class HIDRemoteMonitor {
         parseAndProcess(reportID: reportID, data: data, source: "simulated")
     }
 
-    private func parseAndProcess(reportID: UInt32, data: Data, source: String) {
+    func handleSimulatedBackOnlyReport(reportID: UInt32, data: Data) {
+        let previousBackOnlyMode = backOnlyMode
+        backOnlyMode = true
+        defer { backOnlyMode = previousBackOnlyMode }
+        handleSimulatedReport(reportID: reportID, data: data)
+    }
+
+    @discardableResult
+    private func parseAndProcess(reportID: UInt32, data: Data, source: String) -> Bool {
         guard let usages = parsedUsages(reportID: reportID, data: data, source: source) else {
-            return
+            return false
         }
         processParsedReport(reportID: reportID, data: data, source: source, usages: usages)
+        return true
+    }
+
+    private func scheduleDiscoveryWatchdog() {
+        discoveryRecoveryWatchdog.schedule(
+            isWaiting: { [weak self] in
+                guard let self else { return false }
+                return self.manager != nil && self.activeDevice == nil
+            },
+            rebuild: { [weak self] attempt in
+                guard let self else { return }
+                self.diagnosticLogger("HID DISCOVERY watchdog_rebuild attempt=\(attempt)")
+                self.start(
+                    powerKeySuppressed: self.powerKeySuppressed,
+                    allowedLocationIDs: self.allowedLocationIDs,
+                    allowBackOnly: self.backOnlyMode,
+                    preservingDiscoveryRecovery: true
+                )
+            }
+        )
     }
 
     private func parsedUsages(reportID: UInt32, data: Data, source: String) -> Set<UInt16>? {
@@ -568,7 +674,26 @@ final class HIDRemoteMonitor {
             "HID REPORT accepted source=\(source) id=\(reportID) bytes=\(data.count) " +
                 "usage_count=\(usages.count) buttons=\(Self.buttonList(for: usages))"
         )
-        process(usages: usages)
+        if backOnlyMode {
+            processBackOnly(usages: usages.intersection([RemoteButton.back.hidUsage]))
+        } else {
+            process(usages: usages)
+        }
+    }
+
+    private func processBackOnly(usages: Set<UInt16>) {
+        let pressed = usages.subtracting(activeUsages)
+        activeUsages = usages
+        onActiveButtons?(profileID, RemoteButton.buttons(for: usages))
+        guard pressed.contains(RemoteButton.back.hidUsage) else { return }
+        let configured = ConfiguredButtonAction(action: .deleteBackward, shortcut: nil)
+        guard actionPerformer(.back, .singleClick, configured) else {
+            releaseForRevokedPermissions()
+            return
+        }
+        AppLogger.shared.write(
+            "HID BUTTON button=back trigger=singleClick action=deleteBackward path=back_only"
+        )
     }
 
     func disconnectSimulatedDevice() {
@@ -591,6 +716,10 @@ final class HIDRemoteMonitor {
 
         for usage in pressed.sorted() {
             guard let button = RemoteButton.usageMap[usage] else { continue }
+            if mouseModeEdgeHandler?(button, .down) == true {
+                if !activeDeviceIsSeized { eventSuppressor.arm(button: button, edge: .down) }
+                continue
+            }
             let preflightProfileID = profileID
             let preflightRecognizesDoubleClick = settings.configuredAction(
                 for: button,
@@ -609,7 +738,10 @@ final class HIDRemoteMonitor {
                 recognizesDoubleClick: preflightRecognizesDoubleClick,
                 recognizesLongPress: preflightRecognizesLongPress
             )
-            if !activeDeviceIsSeized, !usesNativePassthrough {
+            // Some TV firmware paths still emit the native keyboard event after
+            // the HID interface is seized. Keep that event inside the tap while
+            // the configured TV action runs, so it cannot reach a focused field.
+            if (!activeDeviceIsSeized || button == .tv), !usesNativePassthrough {
                 eventSuppressor.arm(button: button, edge: .down)
             }
             var shouldPerformAction = true
@@ -683,11 +815,20 @@ final class HIDRemoteMonitor {
                 )
                 guard processGestureCommands(commands) else { return }
             } else {
+                let configuredAction = settings.configuredAction(
+                    for: button, trigger: .singleClick, profileID: profileID
+                )
                 guard shouldAcceptRawPress(
                     button: button,
-                    action: action,
+                    configured: configuredAction,
+                    allowsRapidPress: settings.allowsRapidPress(for: button, profileID: profileID),
                     frontmostBundleIdentifier: frontmostBundleIdentifier()
-                ) else { continue }
+                ) else {
+                    diagnosticLogger(
+                        "HID PRESS rejected button=\(button.rawValue) reason=awaiting_stable_release"
+                    )
+                    continue
+                }
                 diagnosticLogger(
                     "HID GESTURE button=\(button.rawValue) trigger=singleClick path=raw"
                 )
@@ -695,15 +836,21 @@ final class HIDRemoteMonitor {
                 startRepeatIfNeeded(
                     usage: usage,
                     button: button,
-                    action: action
+                    configured: configuredAction
                 )
             }
         }
 
         for usage in released {
             let usedNativePassthrough = nativePassthroughUsages.remove(usage) != nil
-            if !activeDeviceIsSeized, !usedNativePassthrough,
-               let button = RemoteButton.usageMap[usage] {
+            if !usedNativePassthrough,
+               let button = RemoteButton.usageMap[usage],
+               mouseModeEdgeHandler?(button, .up) == true {
+                if !activeDeviceIsSeized { eventSuppressor.arm(button: button, edge: .up) }
+                continue
+            }
+            if let button = RemoteButton.usageMap[usage],
+               (!activeDeviceIsSeized || button == .tv), !usedNativePassthrough {
                 eventSuppressor.arm(button: button, edge: .up)
             }
             repeatTimers.removeValue(forKey: usage)?.cancel()
@@ -833,12 +980,31 @@ final class HIDRemoteMonitor {
     func shouldAcceptRawPress(
         button: RemoteButton,
         action: ButtonAction,
+        allowsRapidPress: Bool = false,
+        frontmostBundleIdentifier: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    ) -> Bool {
+        shouldAcceptRawPress(
+            button: button,
+            configured: ConfiguredButtonAction(action: action, shortcut: nil),
+            allowsRapidPress: allowsRapidPress,
+            frontmostBundleIdentifier: frontmostBundleIdentifier
+        )
+    }
+
+    func shouldAcceptRawPress(
+        button: RemoteButton,
+        configured: ConfiguredButtonAction,
+        allowsRapidPress: Bool = false,
         frontmostBundleIdentifier: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
     ) -> Bool {
         guard !Self.shouldRepeat(
-            action: action,
+            configured: configured,
             frontmostBundleIdentifier: frontmostBundleIdentifier
         ) else { return true }
+        if allowsRapidPress {
+            finishNonRepeatablePress(button)
+            return true
+        }
         nonRepeatableReleaseTimers.removeValue(forKey: button)?.cancel()
         return nonRepeatablePressedButtons.insert(button).inserted
     }
@@ -847,11 +1013,21 @@ final class HIDRemoteMonitor {
         action: ButtonAction,
         frontmostBundleIdentifier: String?
     ) -> Bool {
-        guard action.allowsRepeat else { return false }
+        shouldRepeat(
+            configured: ConfiguredButtonAction(action: action, shortcut: nil),
+            frontmostBundleIdentifier: frontmostBundleIdentifier
+        )
+    }
+
+    static func shouldRepeat(
+        configured: ConfiguredButtonAction,
+        frontmostBundleIdentifier: String?
+    ) -> Bool {
+        guard configured.allowsSingleClickRepeat else { return false }
         guard frontmostBundleIdentifier == PresetApplication.remoteMic.bundleIdentifier else {
             return true
         }
-        return ![.arrowUp, .arrowDown, .arrowLeft, .arrowRight, .deleteBackward].contains(action)
+        return !configured.isDirectionalOrDeleteBackward
     }
 
     private func shouldUseNativePassthrough(
@@ -889,15 +1065,15 @@ final class HIDRemoteMonitor {
     private func startRepeatIfNeeded(
         usage: UInt16,
         button: RemoteButton,
-        action: ButtonAction
+        configured: ConfiguredButtonAction
     ) {
         guard let interval = HIDRemoteTiming.repeatIntervalMilliseconds(for: button) else { return }
         guard
             !settings.hasSecondaryAction(for: button, profileID: profileID),
-            action != .disabled,
-            action != .appSwitcher,
+            configured.action != .disabled,
+            configured.action != .appSwitcher,
             Self.shouldRepeat(
-                action: action,
+                configured: configured,
                 frontmostBundleIdentifier: frontmostBundleIdentifier()
             )
         else { return }
@@ -909,7 +1085,7 @@ final class HIDRemoteMonitor {
             guard let self, self.activeUsages.contains(usage) else { return }
             if self.settings.hasSecondaryAction(for: button, profileID: self.profileID) ||
                 !Self.shouldRepeat(
-                    action: action,
+                    configured: configured,
                     frontmostBundleIdentifier: self.frontmostBundleIdentifier()
                 ) {
                 self.repeatTimers.removeValue(forKey: usage)?.cancel()
@@ -919,11 +1095,14 @@ final class HIDRemoteMonitor {
                 self.releaseForRevokedPermissions()
                 return
             }
-            let configured = ConfiguredButtonAction(
-                action: action,
-                shortcut: self.settings.shortcut(for: button, profileID: self.profileID)
+            let current = self.settings.configuredAction(
+                for: button, trigger: .singleClick, profileID: self.profileID
             )
-            if !self.actionPerformer(button, .singleClick, configured) {
+            guard current == configured else {
+                self.repeatTimers.removeValue(forKey: usage)?.cancel()
+                return
+            }
+            if !self.actionPerformer(button, .singleClick, current) {
                 self.releaseForRevokedPermissions()
             }
         }
@@ -1163,7 +1342,7 @@ final class HIDRemoteMonitor {
         appSwitcherConfirmationProbe?.cancel()
         appSwitcherConfirmationProbe = nil
         appSwitcherOriginBundleIdentifier = nil
-        if !activeDeviceIsSeized {
+        if !activeDeviceIsSeized || activeUsages.contains(RemoteButton.tv.hidUsage) {
             for usage in activeUsages {
                 if let button = RemoteButton.usageMap[usage] {
                     eventSuppressor.arm(button: button, edge: .up)
@@ -1179,6 +1358,16 @@ final class HIDRemoteMonitor {
         resetGestureRecognition()
         activeUsages.removeAll()
         onActiveButtons?(profileID, [])
+    }
+
+    func flushInFlightInputState() {
+        repeatTimers.values.forEach { $0.cancel() }
+        repeatTimers.removeAll()
+        nonRepeatableReleaseTimers.values.forEach { $0.cancel() }
+        nonRepeatableReleaseTimers.removeAll()
+        nonRepeatablePressedButtons.removeAll()
+        resetGestureRecognition()
+        nativePassthroughUsages.removeAll()
     }
 
     private func runtimePermissionsAreValid() -> Bool {
